@@ -12,6 +12,9 @@ import (
 )
 
 const (
+	// missingShortestPathKindID cannot match any database kind and keeps a typed empty match distinct from a wildcard.
+	missingShortestPathKindID int16 = -1
+
 	// expansionRootID names the recursive-state column containing the traversal's initial node ID.
 	expansionRootID pgsql.Identifier = "root_id"
 
@@ -194,6 +197,16 @@ type Expansion struct {
 // UsesSingletonEndpointPair reports whether both expansion endpoints are statically singleton IDs.
 func (s *Expansion) UsesSingletonEndpointPair() bool {
 	return s != nil && s.SingletonRootID != nil && s.SingletonTerminalID != nil
+}
+
+// shortestPathKindIDs preserves an explicitly empty kind match in SQL
+// executors that treat an empty kind array as a wildcard.
+func (s *Expansion) shortestPathKindIDs() []int16 {
+	if s.RelationshipKindsSpecified && len(s.RelationshipKindIDs) == 0 {
+		return []int16{missingShortestPathKindID}
+	}
+
+	return s.RelationshipKindIDs
 }
 
 // NewExpansionModel builds the SQL model fragment responsible for new expansion model.

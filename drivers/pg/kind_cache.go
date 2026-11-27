@@ -128,10 +128,16 @@ func (s *kindCache) fence() {
 // replace does no database I/O. A commit or invalidation racing a fetch leaves
 // the request pending, rather than overwriting more recent metadata.
 func (s *kindCache) replace(base *kindSnapshot, generation uint64, kinds map[graph.Kind]int16, force bool, invalidateTranslations func()) bool {
+	return s.replaceSnapshot(base, generation, kinds, force, invalidateTranslations) != nil
+}
+
+// replaceSnapshot returns the exact installed view so its reader cannot accidentally
+// pin a newer publication that races immediately after installation.
+func (s *kindCache) replaceSnapshot(base *kindSnapshot, generation uint64, kinds map[graph.Kind]int16, force bool, invalidateTranslations func()) *kindSnapshot {
 	s.publication.Lock()
 	defer s.publication.Unlock()
 	if s.current.Load() != base || s.requested.Load() != generation {
-		return false
+		return nil
 	}
 	destructive := false
 	for kind, id := range base.kinds {
@@ -144,21 +150,13 @@ func (s *kindCache) replace(base *kindSnapshot, generation uint64, kinds map[gra
 	if destructive {
 		epoch++
 	}
-	ids := make(map[int16]graph.Kind, len(kinds))
-	for kind, id := range kinds {
-		ids[id] = kind
-	}
-	s.current.Store(&kindSnapshot{
-		kinds:  kinds,
-		ids:    ids,
-		epoch:  epoch,
-		loaded: true,
-	})
+	installed := kindSnapshotFromCatalog(kinds, epoch)
+	s.current.Store(installed)
 	// Publish the new catalog before advancing translation generations, so a
 	// compiler retry in the new generation cannot read the replaced catalog.
 	if destructive || force {
 		invalidateTranslations()
 	}
 	s.acknowledged.Store(generation)
-	return true
+	return installed
 }

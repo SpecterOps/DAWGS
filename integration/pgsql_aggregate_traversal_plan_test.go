@@ -77,19 +77,31 @@ func TestPostgreSQLCorrelatedSuffixSemantics(t *testing.T) {
 	runPostgreSQLTemplateCompilerModes(t, "correlated_suffix_shapes")
 }
 
+// TestPostgreSQLCarriedNodeIntegerIDs preserves integer node identities across compiler modes and carried bindings.
 func TestPostgreSQLCarriedNodeIntegerIDs(t *testing.T) {
 	var corpus cypherTemplateFile
+
 	for _, file := range loadCypherTemplateFiles(t) {
 		if strings.HasSuffix(file.path, "/node_representation_shapes.json") {
 			corpus = file
 			break
 		}
 	}
+
 	require.NotEmpty(t, corpus.Families)
-	nodeKinds, edgeKinds := cypherTemplateKinds([]cypherTemplateFile{corpus})
-	session := Open(t, Options{RequireDriver: pg.DriverName, SkipIfNoConnection: true, SkipIfDriverMismatch: true, CleanupMode: CleanupGraph, ExtraNodeKinds: nodeKinds, ExtraEdgeKinds: edgeKinds})
-	pgDriver := session.DB.(*pg.Driver)
-	defaultGraph, ok := pgDriver.DefaultGraph()
+	var (
+		declaredKinds = cypherTemplateKinds([]cypherTemplateFile{corpus})
+		session       = Open(t, Options{
+			RequireDriver:        pg.DriverName,
+			SkipIfNoConnection:   true,
+			SkipIfDriverMismatch: true,
+			CleanupMode:          CleanupGraph,
+			ExtraNodeKinds:       declaredKinds.nodes,
+			ExtraEdgeKinds:       declaredKinds.edges,
+		})
+		pgDriver         = session.DB.(*pg.Driver)
+		defaultGraph, ok = pgDriver.DefaultGraph()
+	)
 	require.True(t, ok)
 	for _, mode := range []translate.OptimizerMode{translate.OptimizerEnabled, translate.OptimizerDisabled} {
 		for _, hops := range []string{"", "*1..2"} {
@@ -97,14 +109,18 @@ func TestPostgreSQLCarriedNodeIntegerIDs(t *testing.T) {
 				require.NoError(t, session.WithRollbackFixture(t, corpus.Families[0].Fixture, false, func(tx graph.Transaction, ids opengraph.IDMap) error {
 					parsed, err := frontend.ParseCypher(frontend.NewContext(), `MATCH (a) WHERE a.name = 'source' WITH a MATCH (a)-[:F1Edge`+hops+`]->(b) RETURN id(a), id(b)`)
 					require.NoError(t, err)
-					translation, err := translate.TranslateWithOptions(session.Ctx, parsed, pgDriver.KindMapper(), nil, defaultGraph.ID, translate.Options{OptimizerMode: mode})
+					translation, err := translate.TranslateWithOptions(session.Ctx, parsed, pgDriver.KindMapper(), nil, defaultGraph.ID, translate.Options{
+						OptimizerMode: mode,
+					})
 					require.NoError(t, err)
 					formatted, err := translate.Translated(translation)
 					require.NoError(t, err)
 					maps.Copy(translation.Parameters, formatted.Parameters)
 					result := tx.Raw(formatted.Statement, translation.Parameters)
 					defer result.Close()
+
 					var got [][2]int64
+
 					for result.Next() {
 						values := result.Values()
 						require.Len(t, values, 2)
@@ -112,6 +128,7 @@ func TestPostgreSQLCarriedNodeIntegerIDs(t *testing.T) {
 						require.IsType(t, int64(0), values[1])
 						got = append(got, [2]int64{values[0].(int64), values[1].(int64)})
 					}
+
 					require.NoError(t, result.Error())
 					want := [][2]int64{{ids["source"].Int64(), ids["target"].Int64()}}
 					if hops != "" {
@@ -125,8 +142,6 @@ func TestPostgreSQLCarriedNodeIntegerIDs(t *testing.T) {
 	}
 }
 
-// runPostgreSQLTemplateCompilerModes executes a shared template corpus using
-// explicit compiler options; the raw query API does not honor the driver switch.
 // runPostgreSQLTemplateCompilerModes checks one shared fixture corpus against
 // enabled and disabled translation while preserving required SQL snapshots.
 func runPostgreSQLTemplateCompilerModes(t *testing.T, corpusName string) {
@@ -146,14 +161,14 @@ func runPostgreSQLTemplateCompilerModes(t *testing.T, corpusName string) {
 	}
 
 	var (
-		nodeKinds, edgeKinds = cypherTemplateKinds([]cypherTemplateFile{corpus})
-		session              = Open(t, Options{
+		declaredKinds = cypherTemplateKinds([]cypherTemplateFile{corpus})
+		session       = Open(t, Options{
 			RequireDriver:        pg.DriverName,
 			SkipIfNoConnection:   true,
 			SkipIfDriverMismatch: true,
 			CleanupMode:          CleanupGraph,
-			ExtraNodeKinds:       nodeKinds,
-			ExtraEdgeKinds:       edgeKinds,
+			ExtraNodeKinds:       declaredKinds.nodes,
+			ExtraEdgeKinds:       declaredKinds.edges,
 		})
 	)
 	ClearGraph(t, session.DB, session.Ctx)
@@ -172,8 +187,10 @@ func runPostgreSQLTemplateCompilerModes(t *testing.T, corpusName string) {
 				t.Run(family.Name, func(t *testing.T) {
 					for _, variant := range family.Variants {
 						t.Run(variant.Name, func(t *testing.T) {
-							query := renderCypherTemplate(t, family.Template, variant.Vars)
-							parsed, err := frontend.ParseCypher(frontend.NewContext(), query)
+							var (
+								query       = renderCypherTemplate(t, family.Template, variant.Vars)
+								parsed, err = frontend.ParseCypher(frontend.NewContext(), query)
+							)
 							if err != nil {
 								t.Fatal(err)
 							}
@@ -184,8 +201,12 @@ func runPostgreSQLTemplateCompilerModes(t *testing.T, corpusName string) {
 							}
 
 							if err := session.WithRollbackFixture(t, family.Fixture, false, func(tx graph.Transaction, idMap opengraph.IDMap) error {
-								params := resolveFixtureParams(t, mergeParams(family.Params, variant.Params), mergeStringMap(family.NodeParams, variant.NodeParams), mergeStringListMap(family.NodeListParams, variant.NodeListParams), idMap)
-								translation, err := translate.TranslateWithOptions(session.Ctx, parsed, pgDriver.KindMapper(), params, defaultGraph.ID, translate.Options{OptimizerMode: mode})
+								var (
+									params           = resolveFixtureParams(t, mergeParams(family.Params, variant.Params), mergeStringMap(family.NodeParams, variant.NodeParams), mergeStringListMap(family.NodeListParams, variant.NodeListParams), idMap)
+									translation, err = translate.TranslateWithOptions(session.Ctx, parsed, pgDriver.KindMapper(), params, defaultGraph.ID, translate.Options{
+										OptimizerMode: mode,
+									})
+								)
 								if err != nil {
 									t.Fatal(err)
 								}
@@ -256,6 +277,7 @@ func (s livePGKindMapper) AssertKinds(ctx context.Context, kinds graph.Kinds) ([
 	return s.MapKinds(ctx, kinds)
 }
 
+// TestPostgreSQLLiveAggregateTraversalCountPlanShape checks recursive traversal bindings against a live PostgreSQL plan.
 func TestPostgreSQLLiveAggregateTraversalCountPlanShape(t *testing.T) {
 	connStr := os.Getenv("CONNECTION_STRING")
 	if connStr == "" {
@@ -277,6 +299,7 @@ func TestPostgreSQLLiveAggregateTraversalCountPlanShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to parse PG connection string: %v", err)
 	}
+
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		t.Fatalf("failed to connect to PostgreSQL: %v", err)
@@ -299,7 +322,9 @@ func TestPostgreSQLLiveAggregateTraversalCountPlanShape(t *testing.T) {
 		t.Fatalf("failed to parse live aggregate traversal query: %v", err)
 	}
 
-	translation, err := translate.Translate(ctx, regularQuery, livePGKindMapper{pool: pool}, nil, translate.DefaultGraphID)
+	translation, err := translate.Translate(ctx, regularQuery, livePGKindMapper{
+		pool: pool,
+	}, nil, translate.DefaultGraphID)
 	if err != nil {
 		t.Fatalf("failed to translate live aggregate traversal query: %v", err)
 	}
@@ -328,11 +353,13 @@ func TestPostgreSQLLiveAggregateTraversalCountPlanShape(t *testing.T) {
 			t.Fatalf("expected translated SQL to contain %q, got:\n%s", expected, sqlQuery.Statement)
 		}
 	}
+
 	if strings.Contains(normalizedSQL, "group by (") {
 		t.Fatalf("expected aggregate traversal SQL to avoid grouping by composites, got:\n%s", sqlQuery.Statement)
 	}
 
 	plan := explainAggregateTraversalPlan(ctx, t, pool, sqlQuery.Statement, translation.Parameters)
+
 	for _, expected := range []string{
 		"CTE traversal",
 		"Recursive Union",
@@ -345,6 +372,7 @@ func TestPostgreSQLLiveAggregateTraversalCountPlanShape(t *testing.T) {
 			t.Fatalf("expected PostgreSQL plan to contain %q, got:\n%s", expected, plan)
 		}
 	}
+
 	for _, unexpected := range []string{
 		"end_id = source_node",
 		"end_id = traversal",

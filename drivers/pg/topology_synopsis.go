@@ -57,7 +57,7 @@ func (s *Driver) RefreshTraversalTopologySynopsis(ctx context.Context, target gr
 	if target.Name == "" {
 		return TraversalTopologySynopsis{}, fmt.Errorf("topology synopsis requires a named graph")
 	}
-	conn, err := s.pool.Acquire(ctx)
+	conn, err := acquireSQLConnection(ctx, s.pool, nil)
 	if err != nil {
 		return TraversalTopologySynopsis{}, fmt.Errorf("acquire connection for topology synopsis: %w", err)
 	}

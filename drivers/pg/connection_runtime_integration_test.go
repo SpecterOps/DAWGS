@@ -24,23 +24,46 @@ import (
 )
 
 var (
+	// v2IntegrationGraphName names the graph every V2 runtime integration
+	// fixture writes to.
+	v2IntegrationGraphName = "pg_v2_integration"
+
+	// clearV2IntegrationEdgesQuery removes the V2 integration graph's edges
+	// through the graph-name lookup so fixture cleanup needs no graph ID.
+	clearV2IntegrationEdgesQuery = "delete from edge where graph_id = (select id from graph where name = '" + v2IntegrationGraphName + "')"
+)
+
+var (
+	// v2IntegrationNodeKind identifies the node kind seeded by V2 integration fixtures.
 	v2IntegrationNodeKind = graph.StringKind("PGV2IntegrationNode")
+
+	// v2IntegrationEdgeKind identifies the relationship kind seeded by V2 integration fixtures.
 	v2IntegrationEdgeKind = graph.StringKind("PGV2IntegrationEdge")
-	v2IntegrationSchema   = graph.Schema{
+
+	// v2IntegrationSchema declares the single-graph schema every V2 integration fixture asserts.
+	v2IntegrationSchema = graph.Schema{
 		Graphs: []graph.Graph{{
-			Name:  "pg_v2_integration",
+			Name:  v2IntegrationGraphName,
 			Nodes: graph.Kinds{v2IntegrationNodeKind},
 			Edges: graph.Kinds{v2IntegrationEdgeKind},
 		}},
-		DefaultGraph: graph.Graph{Name: "pg_v2_integration"},
+		DefaultGraph: graph.Graph{
+			Name: v2IntegrationGraphName,
+		},
 	}
 )
 
+// v2IntegrationFixture holds the endpoints of the single edge seeded for a test.
 type v2IntegrationFixture struct {
+	// start is the source node ID of the seeded relationship.
 	start graph.ID
-	end   graph.ID
+
+	// end is the target node ID of the seeded relationship.
+	end graph.ID
 }
 
+// postgresV2IntegrationConnectionString returns the PostgreSQL CONNECTION_STRING,
+// skipping the test when it is unset or not a PostgreSQL URL.
 func postgresV2IntegrationConnectionString(t *testing.T) string {
 	t.Helper()
 	connectionString := os.Getenv("CONNECTION_STRING")
@@ -80,6 +103,8 @@ func newV2IntegrationDriver(t *testing.T, maxConns int32, capacity int, afterRel
 	return driver
 }
 
+// requireEventually polls condition until it holds or a two-second deadline
+// expires, failing the test with description.
 func requireEventually(t *testing.T, condition func() bool, description string) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -92,6 +117,8 @@ func requireEventually(t *testing.T, condition func() bool, description string) 
 	t.Fatalf("timed out waiting for %s", description)
 }
 
+// setUpV2IntegrationGraph asserts the V2 schema, clears stale rows, seeds one
+// relationship between two nodes, and registers cleanup of the seeded rows.
 func setUpV2IntegrationGraph(t *testing.T, driver *Driver) v2IntegrationFixture {
 	t.Helper()
 	ctx := context.Background()
@@ -131,14 +158,18 @@ func setUpV2IntegrationGraph(t *testing.T, driver *Driver) v2IntegrationFixture 
 	return fixture
 }
 
+// deleteV2IntegrationRelationships removes every edge of the fixture graph
+// through the raw graph-name cleanup query.
 func deleteV2IntegrationRelationships(tx graph.Transaction) error {
-	result := tx.Raw("delete from edge where graph_id = (select id from graph where name = 'pg_v2_integration')", nil)
+	result := tx.Raw(clearV2IntegrationEdgesQuery, nil)
 	defer result.Close()
 	for result.Next() {
 	}
 	return result.Error()
 }
 
+// TestV2RefreshTraversalTopologySynopsisTracksGraphMutation verifies that a
+// synopsis refresh after a write advances epochs and node counts.
 func TestV2RefreshTraversalTopologySynopsisTracksGraphMutation(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 1, 4, nil)
 	setUpV2IntegrationGraph(t, driver)
@@ -164,6 +195,8 @@ func TestV2RefreshTraversalTopologySynopsisTracksGraphMutation(t *testing.T) {
 	require.GreaterOrEqual(t, refreshed.NodeCount, initial.NodeCount+1)
 }
 
+// structuralASPV3Policy builds a structurally authorized ASP v3 traversal
+// policy whose allowlist covers the given evidence query.
 func structuralASPV3Policy(t *testing.T, evidenceQuery string) TraversalPolicy {
 	t.Helper()
 	shape := TraversalShape{
@@ -210,6 +243,8 @@ func structuralASPV3Policy(t *testing.T, evidenceQuery string) TraversalPolicy {
 	}
 }
 
+// TestV2StructuralTraversalPolicyExecutesVerifiedEquivalentShape verifies a
+// structurally authorized ASP policy serves an equivalent-shape query.
 func TestV2StructuralTraversalPolicyExecutesVerifiedEquivalentShape(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 1, 4, nil)
 	fixture := setUpV2IntegrationGraph(t, driver)
@@ -229,6 +264,8 @@ func TestV2StructuralTraversalPolicyExecutesVerifiedEquivalentShape(t *testing.T
 	require.Equal(t, uint64(1), stats.StrategySelection.StructuralAuthorized)
 }
 
+// TestV2TopologyRouteDecisionShadowsOnlyWithinStableSnapshot verifies route
+// decisions shadow the incumbent only inside one stable snapshot.
 func TestV2TopologyRouteDecisionShadowsOnlyWithinStableSnapshot(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 1, 4, nil)
 	setUpV2IntegrationGraph(t, driver)
@@ -258,6 +295,8 @@ RETURN path`
 	require.Equal(t, uint64(1), stats.ShadowHit)
 }
 
+// v2TopologyFixedSuffixPolicy builds a topology-selected fixed-suffix policy
+// whose allowlist covers the given evidence query and shape.
 func v2TopologyFixedSuffixPolicy(t *testing.T, evidenceQuery string, shape TraversalShape) TraversalPolicy {
 	t.Helper()
 	digest := TraversalPolicyQuerySHA256(evidenceQuery)
@@ -296,6 +335,8 @@ func v2TopologyFixedSuffixPolicy(t *testing.T, evidenceQuery string, shape Trave
 	}
 }
 
+// TestV2TopologyFixedSuffixExecutesOnlyAfterSnapshotRouteCacheHit verifies the
+// fixed-suffix candidate executes only after a snapshot route-cache hit.
 func TestV2TopologyFixedSuffixExecutesOnlyAfterSnapshotRouteCacheHit(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 1, 8, nil)
 	setUpV2IntegrationGraph(t, driver)
@@ -339,8 +380,9 @@ RETURN path`
 	require.Equal(t, uint64(1), stats.StrategySelection.TopologySelected)
 }
 
-// Even an allowlisted manifest cannot enroll a correlated suffix outside the
-// compiler's exact reverse envelope. Both policy versions must use the incumbent.
+// TestV2TopologyFixedSuffixKeepsCorrelatedPredicatesOnIncumbent verifies that
+// even an allowlisted manifest cannot enroll a correlated suffix outside the
+// compiler's exact reverse envelope, so both policy versions keep the incumbent.
 func TestV2TopologyFixedSuffixKeepsCorrelatedPredicatesOnIncumbent(t *testing.T) {
 	for _, firstUse := range []bool{false, true} {
 		t.Run(fmt.Sprint(firstUse), func(t *testing.T) {
@@ -418,6 +460,8 @@ WHERE terminal.name = wanted RETURN path`
 	}
 }
 
+// TestV2TopologyFixedSuffixFirstUseExecutesWithinStableSnapshot verifies the
+// first-use fixed-suffix candidate executes within one stable snapshot.
 func TestV2TopologyFixedSuffixFirstUseExecutesWithinStableSnapshot(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 1, 8, nil)
 	setUpV2IntegrationGraph(t, driver)
@@ -455,6 +499,7 @@ func TestV2TopologyFixedSuffixFirstUseExecutesWithinStableSnapshot(t *testing.T)
 	require.Equal(t, uint64(1), stats.StrategySelection.TopologySelected)
 }
 
+// snapshotQuery executes query on database and returns every result row.
 func snapshotQuery(ctx context.Context, database graph.Database, query string, parameters map[string]any) ([][]any, error) {
 	var rows [][]any
 	err := database.ReadTransaction(ctx, func(tx graph.Transaction) error {
@@ -468,6 +513,8 @@ func snapshotQuery(ctx context.Context, database graph.Database, query string, p
 	return rows, err
 }
 
+// rawExecutionError runs a guaranteed divide-by-zero raw statement and returns
+// its execution error.
 func rawExecutionError(ctx context.Context, database graph.Database) error {
 	return database.ReadTransaction(ctx, func(tx graph.Transaction) error {
 		result := tx.Raw("select 1 / 0", nil)
@@ -478,10 +525,13 @@ func rawExecutionError(ctx context.Context, database graph.Database) error {
 	})
 }
 
+// v2ScalarQuery returns the node-count query used to warm and compare caches.
 func v2ScalarQuery() string {
 	return "MATCH (n:PGV2IntegrationNode) RETURN count(n)"
 }
 
+// TestV2NewPoolConstructsAnExplicitOptInDriver verifies an explicitly
+// constructed pool applies the configured cache capacity and pool bounds.
 func TestV2NewPoolConstructsAnExplicitOptInDriver(t *testing.T) {
 	poolConfig, err := pgxpool.ParseConfig(postgresV2IntegrationConnectionString(t))
 	require.NoError(t, err)
@@ -505,6 +555,8 @@ func TestV2NewPoolConstructsAnExplicitOptInDriver(t *testing.T) {
 	require.NotEmpty(t, stats.Connections)
 }
 
+// TestV2TranslationCacheSurvivesLeaseReleaseAndReacquisition verifies a
+// connection keeps its translation cache across release and reacquisition.
 func TestV2TranslationCacheSurvivesLeaseReleaseAndReacquisition(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 1, 4, nil)
 	setUpV2IntegrationGraph(t, driver)
@@ -609,6 +661,8 @@ func TestV2StatementWarmupUsesPooledPGXCacheNames(t *testing.T) {
 	}, "prepared statement retirement")
 }
 
+// TestV2StatementWarmupPolicyAppliesToNewConnections verifies the warmup policy
+// prepares the statement on connections created after the policy was set.
 func TestV2StatementWarmupPolicyAppliesToNewConnections(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 1, 1, nil)
 	ctx := context.Background()
@@ -624,6 +678,8 @@ func TestV2StatementWarmupPolicyAppliesToNewConnections(t *testing.T) {
 	require.Equal(t, 1, prepared)
 }
 
+// TestV2PhysicalConnectionsHaveIndependentCaches verifies two physical
+// connections hold separate translation cache instances.
 func TestV2PhysicalConnectionsHaveIndependentCaches(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 2, 2, nil)
 	ctx := context.Background()
@@ -647,6 +703,8 @@ func TestV2PhysicalConnectionsHaveIndependentCaches(t *testing.T) {
 	require.Zero(t, secondCache.statsSnapshot().Entries)
 }
 
+// TestV2ConnectionCloseAndRejectedReleaseDestroyCaches verifies pool reset and
+// rejected releases destroy per-connection translation caches.
 func TestV2ConnectionCloseAndRejectedReleaseDestroyCaches(t *testing.T) {
 	t.Run("pool reset retires state and replacement starts empty", func(t *testing.T) {
 		driver := newV2IntegrationDriver(t, 1, 2, nil)
@@ -690,6 +748,9 @@ func TestV2ConnectionCloseAndRejectedReleaseDestroyCaches(t *testing.T) {
 	})
 }
 
+// TestV2SchemaGenerationAndCapacityPreventStaleTranslationReuse verifies a kind
+// refresh bumps the schema generation and the capacity bound evicts stale
+// translations instead of reusing them.
 func TestV2SchemaGenerationAndCapacityPreventStaleTranslationReuse(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 1, 1, nil)
 	fixture := setUpV2IntegrationGraph(t, driver)
@@ -716,6 +777,10 @@ func TestV2SchemaGenerationAndCapacityPreventStaleTranslationReuse(t *testing.T)
 	require.Equal(t, 1, stats.CapacityPerConnection)
 }
 
+// TestFinalizedDriverPreservesCoreResultsAndFailureBoundaries verifies a
+// finalized driver produces results identical to a default driver, including
+// translation errors, raw execution errors, rollback boundaries, cancellation,
+// and post-failure reads.
 func TestFinalizedDriverPreservesCoreResultsAndFailureBoundaries(t *testing.T) {
 	configuredDriver := newV2IntegrationDriver(t, 1, 4, nil)
 	fixture := setUpV2IntegrationGraph(t, configuredDriver)

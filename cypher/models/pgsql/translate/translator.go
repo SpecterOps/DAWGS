@@ -73,6 +73,8 @@ type Translator struct {
 	translation Result
 	// parameterSources maps generated parameter identifiers back to caller symbols.
 	parameterSources map[string]string
+	// parameterBindings keeps caller parameters separate from Cypher variable and projection aliases.
+	parameterBindings map[string]*BoundIdentifier
 	// treeTranslator lowers the current Cypher expression tree into PostgreSQL expressions.
 	treeTranslator *ExpressionTreeTranslator
 	// query holds the PostgreSQL query model under construction.
@@ -157,15 +159,16 @@ func NewTranslator(ctx context.Context, kindMapper pgsql.KindMapper, parameters 
 			ParameterSources: parameterSources,
 			GraphID:          graphID,
 		},
-		ctx:              ctx,
-		kindMapper:       ctxAwareKindMapper,
-		graphID:          graphID,
-		parameters:       inputParameters,
-		parameterSources: parameterSources,
-		treeTranslator:   NewExpressionTreeTranslator(ctxAwareKindMapper),
-		query:            &Query{},
-		scope:            NewScope(),
-		unwindTargets:    map[*cypher.Variable]struct{}{},
+		ctx:               ctx,
+		kindMapper:        ctxAwareKindMapper,
+		graphID:           graphID,
+		parameters:        inputParameters,
+		parameterSources:  parameterSources,
+		parameterBindings: map[string]*BoundIdentifier{},
+		treeTranslator:    NewExpressionTreeTranslator(ctxAwareKindMapper),
+		query:             &Query{},
+		scope:             NewScope(),
+		unwindTargets:     map[*cypher.Variable]struct{}{},
 	}
 
 	translator.scope.SetGraphID(graphID)
@@ -336,18 +339,14 @@ func (s *Translator) Enter(expression cypher.SyntaxNode) {
 		})
 
 	case *cypher.Parameter:
-		var (
-			cypherIdentifier = pgsql.Identifier(typedExpression.Symbol)
-			binding, bound   = s.scope.AliasedLookup(cypherIdentifier)
-		)
+		binding, bound := s.parameterBindings[typedExpression.Symbol]
 
-		if !bound {
+		if !bound || typedExpression.Symbol == "" {
 			if parameterBinding, err := s.scope.DefineNew(pgsql.ParameterIdentifier); err != nil {
 				s.SetError(err)
 			} else {
-				// Alias the old parameter identifier to the synthetic one
-				if cypherIdentifier != "" {
-					s.scope.Alias(cypherIdentifier, parameterBinding)
+				if typedExpression.Symbol != "" {
+					s.parameterBindings[typedExpression.Symbol] = parameterBinding
 				}
 
 				parameterValue := s.resolveParameterValue(typedExpression)

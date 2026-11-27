@@ -156,6 +156,9 @@ type config struct {
 	PostgresForceExpansion string
 	// PostgresTraversalTelemetry selects off, summary, or an untimed diagnostic replay.
 	PostgresTraversalTelemetry string
+	// PostgresRuntimePool measures the production pool constructor with its
+	// default connection-local translation caches.
+	PostgresRuntimePool bool
 	// PostgresExpansionOrientationShadow executes the incumbent while recording the orientation policy's SQL-visible choice.
 	PostgresExpansionOrientationShadow bool
 	// PostgresExpansionOrientationTournament executes the guarded selector's
@@ -385,6 +388,25 @@ type config struct {
 	P5AdjacencyFeasibilityOutput string
 }
 
+// flagPostgresRuntimePool identifies the production runtime-pool treatment in
+// both the invocation and confirmation reports.
+const flagPostgresRuntimePool = "postgres-runtime-pool"
+
+// forcedSelectorOrProbeModeSelected reports whether the run selects a forced
+// traversal executor, a forced expansion search, an orientation mode, a
+// suffix-reverse mode, a production manifest, or the suffix-route closure.
+// The runtime-pool arm rejects these modes to exercise the driver's Cypher entry point.
+func forcedSelectorOrProbeModeSelected(cfg config, orientationMode, suffixMode bool) bool {
+	return cfg.PostgresForceShortest != "" || cfg.PostgresForceExpansion != "" || orientationMode || suffixMode ||
+		cfg.PostgresProductionManifest != "" || cfg.PostgresSuffixRouteComponentClosure
+}
+
+// sideMeasurementsSelected reports whether the run opts into PostgreSQL
+// reference-arm captures or concurrency side measurements.
+func sideMeasurementsSelected(cfg config) bool {
+	return cfg.PostgresReferences || len(cfg.Concurrency) != 0
+}
+
 // parseConfig parses graphbench flags and rejects unsafe or incomplete workflow combinations.
 func parseConfig(args []string, env func(string) string) (config, error) {
 	flags := flag.NewFlagSet("graphbench", flag.ContinueOnError)
@@ -472,6 +494,7 @@ func parseConfig(args []string, env func(string) string) (config, error) {
 	flags.BoolVar(&cfg.PostgresRepeatableRead, "postgres-repeatable-read", false, "measure PostgreSQL under an explicit Repeatable Read transaction")
 	flags.StringVar(&cfg.PostgresForceExpansion, "postgres-force-expansion-search", "", "tool-only forced PostgreSQL expansion search (supported: EXPANSION-SUFFIX-SEEDED-REVERSE, EXPANSION-ENDPOINT-SEEDED-REVERSE)")
 	flags.StringVar(&cfg.PostgresTraversalTelemetry, "postgres-traversal-telemetry", postgresTraversalTelemetryOff, "PostgreSQL traversal telemetry level (off, summary, or diagnostic); replays run outside timed samples")
+	flags.BoolVar(&cfg.PostgresRuntimePool, flagPostgresRuntimePool, false, "build the pool through the production runtime constructor with default translation caches")
 	flags.BoolVar(&cfg.PostgresExpansionOrientationShadow, "postgres-expansion-orientation-shadow", false, "tool-only orientation-probe shadow mode; executes only the exact incumbent traversal arm")
 	flags.BoolVar(&cfg.PostgresExpansionOrientationTournament, "postgres-expansion-orientation-tournament", false, "tool-only guarded orientation-probe mode; executes the selected exact arm")
 	flags.StringVar(&cfg.PostgresExpansionOrientationPolicy, "postgres-expansion-orientation-policy", "", "tool-only immutable orientation policy (orientation-probe-v1 or orientation-probe-v2; default: v1)")
@@ -1252,6 +1275,12 @@ func parseConfig(args []string, env func(string) string) (config, error) {
 	if cfg.PostgresSuffixRouteComponentClosure && (cfg.SessionMemoryCeilingBytes <= 0 || cfg.PoolMemoryCeilingBytes <= 0) {
 		return config{}, fmt.Errorf("PostgreSQL suffix-route closure requires positive session and pool memory ceilings")
 	}
+	if cfg.PostgresRuntimePool && forcedSelectorOrProbeModeSelected(cfg, orientationMode, suffixMode) {
+		return config{}, fmt.Errorf("PostgreSQL runtime pool arm is a standalone mode")
+	}
+	if cfg.PostgresRuntimePool && sideMeasurementsSelected(cfg) {
+		return config{}, fmt.Errorf("PostgreSQL runtime pool arm does not support reference or concurrency side measurements")
+	}
 	if cfg.PostgresExpansionOrientationPolicy != "" && !orientationMode {
 		return config{}, fmt.Errorf("PostgreSQL expansion orientation policy requires shadow or tournament mode")
 	}
@@ -1281,6 +1310,9 @@ func parseConfig(args []string, env func(string) string) (config, error) {
 		return config{}, err
 	}
 	cfg.Modes = modes
+	if cfg.PostgresRuntimePool && cfg.ExistingGraph {
+		return config{}, fmt.Errorf("PostgreSQL runtime pool arm requires managed fixture execution")
+	}
 	if cfg.ExistingGraph {
 		if cfg.AnchorManifest == "" {
 			return config{}, fmt.Errorf("existing-graph mode requires anchor-manifest")
@@ -1981,7 +2013,7 @@ func main() {
 					},
 				}
 			}
-			runner, err := newPostgresSQLRunnerWithExistingGraph(ctx, cfg.DatasetDir, pgConnection, corpus, cfg.PoolSize, cfg.Round, cfg.Concurrency, cfg.PostgresReferences, cfg.PostgresReferenceArms, cfg.PostgresForceShortest, cfg.PostgresForceExpansion, existingOptions)
+			runner, err := newPostgresSQLRunnerWithExistingGraph(ctx, cfg.DatasetDir, pgConnection, corpus, cfg.PoolSize, cfg.Round, cfg.Concurrency, cfg.PostgresReferences, cfg.PostgresReferenceArms, cfg.PostgresForceShortest, cfg.PostgresForceExpansion, cfg.PostgresRuntimePool, existingOptions)
 			if err != nil {
 				fatal("open postgres_sql runner: %v", err)
 			}

@@ -21,15 +21,6 @@ const (
 	compactBuilderCachePolicySuffix = ":snapshot-owned-asp-v2"
 )
 
-// compiledBuilderQuery keeps a rendered builder statement and its execution bindings together.
-type compiledBuilderQuery struct {
-	// statement is the PostgreSQL statement generated for this compilation mode.
-	statement string
-
-	// bindings contains request-local values for the generated statement parameters.
-	bindings map[string]any
-}
-
 // builderCommentNewlines keeps rendered Cypher comments confined to SQL comment lines.
 var builderCommentNewlines = strings.NewReplacer("\r\n", "\n-- ", "\r", "\n-- ", "\n", "\n-- ")
 
@@ -73,48 +64,46 @@ func (s preparedRegularQuery) translationQuery() (*cypher.RegularQuery, error) {
 	return owned, nil
 }
 
-// Both PostgreSQL Cypher entry points share cacheability rules, with separate
-// identities because formatted builder text cannot represent every AST detail.
-func (s *SchemaManager) compileText(ctx context.Context, source string, parameters map[string]any, graphID int32) (string, map[string]any, error) {
-	return s.compile(ctx, strings.TrimSpace(source), parameters, graphID, nil, func() (*cypher.RegularQuery, error) {
+// compileText compiles parsed text against the manager's catalog with a text cache key.
+func (s *SchemaManager) compileText(ctx context.Context, source string, parameters map[string]any, graphID int32) (CompiledQuery, error) {
+	return s.compileWithMapperOptions(ctx, strings.TrimSpace(source), parameters, graphID, nil, func() (*cypher.RegularQuery, error) {
 		return frontend.ParseCypher(frontend.NewContext(), source)
+	}, s, compilationOptions{})
+}
+
+// compileRegularQuery compiles the native AST using its structural cache identity.
+func (s *SchemaManager) compileRegularQuery(ctx context.Context, prepared preparedRegularQuery, graphID int32) (CompiledQuery, error) {
+	return s.compileWithMapperOptions(ctx, prepared.source, prepared.parameters, graphID, &prepared.identity, prepared.translationQuery, s, compilationOptions{})
+}
+
+// compileWithMapperAndCompactSearch admits V2 when the executing builder owns its snapshot and query budget.
+func (s *SchemaManager) compileWithMapperAndCompactSearch(ctx context.Context, source string, parameters map[string]any, graphID int32, identity *builderCacheIdentity, parse func() (*cypher.RegularQuery, error), mapper KindMapper, compactSearch bool) (CompiledQuery, error) {
+	return s.compileWithMapperOptions(ctx, source, parameters, graphID, identity, parse, mapper, compilationOptions{
+		compactSearch: compactSearch,
 	})
 }
 
-func (s *SchemaManager) compileRegularQuery(ctx context.Context, prepared preparedRegularQuery, graphID int32) (string, map[string]any, error) {
-	return s.compile(ctx, prepared.source, prepared.parameters, graphID, &prepared.identity, func() (*cypher.RegularQuery, error) {
-		return prepared.translationQuery()
-	})
+// compilationOptions describes the execution and retention guarantees of the caller.
+type compilationOptions struct {
+	// compactSearch requires an execution owner with a stable snapshot and a query budget.
+	compactSearch bool
+
+	// forceUncached excludes unverified external metadata views from shared SQL retention.
+	forceUncached bool
 }
 
-func (s *SchemaManager) compile(ctx context.Context, source string, parameters map[string]any, graphID int32, identity *builderCacheIdentity, parse func() (*cypher.RegularQuery, error)) (string, map[string]any, error) {
-	return s.compileWithMapper(ctx, source, parameters, graphID, identity, parse, s)
-}
-
-// compileWithMapper preserves legacy compilation for callers without compact snapshot ownership.
-func (s *SchemaManager) compileWithMapper(ctx context.Context, source string, parameters map[string]any, graphID int32, identity *builderCacheIdentity, parse func() (*cypher.RegularQuery, error), mapper KindMapper) (string, map[string]any, error) {
-	if compiled, err := s.compileWithMapperAndCompactSearch(ctx, source, parameters, graphID, identity, parse, mapper, false); err != nil {
-		return "", nil, err
-	} else {
-		return compiled.statement, compiled.bindings, nil
-	}
-}
-
-// compileWithMapperAndCompactSearch admits V2 only when the executing builder
-// has independently established its stable snapshot and query budget lifetime.
-func (s *SchemaManager) compileWithMapperAndCompactSearch(ctx context.Context, source string, parameters map[string]any, graphID int32, identity *builderCacheIdentity, parse func() (*cypher.RegularQuery, error), mapper KindMapper, compactSearch bool) (compiledBuilderQuery, error) {
+// compileWithMapperOptions renders SQL and obtains its bindings under the caller's cache policy.
+func (s *SchemaManager) compileWithMapperOptions(ctx context.Context, source string, parameters map[string]any, graphID int32, identity *builderCacheIdentity, parse func() (*cypher.RegularQuery, error), mapper KindMapper, options compilationOptions) (CompiledQuery, error) {
 	var (
-		statement string
-		bindings  map[string]any
-		err       error
-
+		localMapper        = compilationKindMapper(mapper)
 		translationCache   = s.compilationCacheProvider.TranslationCache()
 		optimized          = OptimizedTranslationEnabled()
 		translationOptions = translate.Options{
 			OptimizerMode:                   translate.OptimizerDisabled,
-			DisableBudgetedAllShortestPaths: !compactSearch,
+			DisableBudgetedAllShortestPaths: !options.compactSearch,
 		}
 	)
+
 	if optimized {
 		translationOptions.OptimizerMode = translate.OptimizerEnabled
 	}
@@ -128,9 +117,11 @@ func (s *SchemaManager) compileWithMapperAndCompactSearch(ctx context.Context, s
 			return "", translationCacheBuildResult{}, err
 		} else {
 			maps.Copy(translated.Parameters, sqlQuery.Parameters)
-			if local, ok := mapper.(*transactionKindMapper); ok && local.bypassTranslations() {
+
+			if options.forceUncached || localMapper != nil && localMapper.bypassTranslations() {
 				translated.HasMissingKinds = true
 			}
+
 			return sqlQuery.Statement, translationCacheBuildResult{
 				hasMissingKinds:   translated.HasMissingKinds,
 				parameters:        translated.Parameters,
@@ -140,16 +131,26 @@ func (s *SchemaManager) compileWithMapperAndCompactSearch(ctx context.Context, s
 		}
 	}
 
-	if local, ok := mapper.(*transactionKindMapper); ok && local.bypassTranslations() {
+	var (
+		statement string
+		bindings  map[string]any
+		err       error
+	)
+
+	switch {
+	case options.forceUncached || localMapper != nil && localMapper.bypassTranslations():
 		statement, bindings, err = translationCache.buildUncached(build)
-	} else if !optimized {
+
+	case !optimized:
 		statement, bindings, err = translationCache.BuildUnoptimized(build)
-	} else if identity != nil && !identity.valid {
+
+	case identity != nil && !identity.valid:
 		translationCache.bypasses.Add(1)
 		statement, bindings, err = translationCache.buildUncached(build)
-	} else {
+
+	default:
 		key := translationCache.Key(source, graphID, parameters)
-		if compactSearch {
+		if options.compactSearch {
 			key.policy += compactBuilderCachePolicySuffix
 		}
 		if identity != nil {
@@ -160,12 +161,12 @@ func (s *SchemaManager) compileWithMapperAndCompactSearch(ctx context.Context, s
 		statement, bindings, err = translationCache.GetOrBuildContext(ctx, key, parameters, build)
 	}
 	if err != nil {
-		return compiledBuilderQuery{}, err
+		return CompiledQuery{}, err
 	}
 
-	return compiledBuilderQuery{
-		statement: statement,
-		bindings:  bindings,
+	return CompiledQuery{
+		Statement:  statement,
+		Parameters: bindings,
 	}, nil
 }
 

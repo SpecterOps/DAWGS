@@ -19,6 +19,72 @@ const (
 
 	// topologyRouteDecisionMaximumEntry rejects unusually large individual cache keys.
 	topologyRouteDecisionMaximumEntry = 4 * 1024
+
+	// topologyRouteDecisionEntryOverheadBytes estimates the per-entry storage
+	// overhead beside the fingerprinted key material itself.
+	topologyRouteDecisionEntryOverheadBytes = 64
+
+	// topologyRouteDecisionMaximumRatioPerMille is the frozen v1 edge-to-node
+	// ratio bound in per mille, making the accepted estimate exactly
+	// edge_count <= node_count.
+	topologyRouteDecisionMaximumRatioPerMille = 1000
+)
+
+const (
+	// topologySynopsisSchemaVersionV2 identifies the synopsis schema version
+	// this decision protocol validates against.
+	topologySynopsisSchemaVersionV2 = "topology-synopsis-schema-v2"
+)
+
+// Route arm vocabulary recorded in TraversalRouteDecision telemetry. The
+// Mode field stays a string so the JSON contract is unchanged; these untyped
+// constants keep emitted values from drifting between sites.
+const (
+	// topologyRouteModeIncumbent identifies the incumbent SQL arm.
+	topologyRouteModeIncumbent = "incumbent"
+
+	// topologyRouteModeCandidate identifies the snapshot candidate arm.
+	topologyRouteModeCandidate = "candidate"
+)
+
+// Decline and selection rationale vocabulary recorded in
+// TraversalRouteDecision telemetry.
+const (
+	// topologyRouteReasonDisabled records a decline because the transaction
+	// cannot host a snapshot-bound route decision at all.
+	topologyRouteReasonDisabled = "topology_route_disabled"
+
+	// topologyRouteReasonParametersUnverifiable records a decline whose
+	// parameters could not be fingerprinted deterministically.
+	topologyRouteReasonParametersUnverifiable = "topology_route_parameters_unverifiable"
+
+	// topologyRouteReasonSynopsisUnavailable records a decline because the
+	// graph's topology synopsis is missing, stale, or empty.
+	topologyRouteReasonSynopsisUnavailable = "topology_synopsis_unavailable"
+
+	// topologyRouteReasonEstimateRejected records a decline whose estimator
+	// identity or ratio bound failed synopsis validation.
+	topologyRouteReasonEstimateRejected = "topology_estimate_rejected"
+
+	// topologyRouteReasonCandidateHit records a repeated exact observation
+	// selecting the snapshot candidate arm.
+	topologyRouteReasonCandidateHit = "topology_route_candidate_hit"
+
+	// topologyRouteReasonShadowHit records a repeated exact observation the
+	// shadow arm declines to incumbent SQL.
+	topologyRouteReasonShadowHit = "topology_route_shadow_hit"
+
+	// topologyRouteReasonFirstUseCandidate records the separately versioned
+	// first-use protocol selecting the snapshot candidate arm.
+	topologyRouteReasonFirstUseCandidate = "topology_route_first_use_candidate"
+
+	// topologyRouteReasonCapacity records a decline because the
+	// transaction's observation cache is at capacity.
+	topologyRouteReasonCapacity = "topology_route_capacity"
+
+	// topologyRouteReasonShadowMiss records a first observation the shadow
+	// arm declines to incumbent SQL.
+	topologyRouteReasonShadowMiss = "topology_route_shadow_miss"
 )
 
 // topologyRouteDecisionOwner assigns distinct identities to transaction-local route caches.
@@ -115,24 +181,36 @@ func (s *transaction) topologyRouteDecision(graphID int32, shape TraversalShape,
 	}
 	cache := s.topologyRouteDecisions
 	if cache == nil || cache.disabled || s.tx == nil || !stableSnapshotIsolation(s.isolation) {
-		s.recordTopologyRouteDecision(TraversalRouteDecision{Mode: "incumbent", Reason: "topology_route_disabled"})
+		s.recordTopologyRouteDecision(TraversalRouteDecision{
+			Mode:   topologyRouteModeIncumbent,
+			Reason: topologyRouteReasonDisabled,
+		})
 		return false
 	}
 	parametersFingerprint, valid := topologyRouteParameterFingerprint(parameters)
 	if !valid {
-		s.recordTopologyRouteDecision(TraversalRouteDecision{Mode: "incumbent", Reason: "topology_route_parameters_unverifiable"})
+		s.recordTopologyRouteDecision(TraversalRouteDecision{
+			Mode:   topologyRouteModeIncumbent,
+			Reason: topologyRouteReasonParametersUnverifiable,
+		})
 		return false
 	}
 	synopsis, err := s.traversalTopologySynopsis(graphID)
-	if err != nil || !synopsis.Available() || synopsis.SchemaVersion != "topology-synopsis-schema-v2" || synopsis.NodeCount == 0 || synopsis.EdgeCount == 0 {
-		s.recordTopologyRouteDecision(TraversalRouteDecision{Mode: "incumbent", Reason: "topology_synopsis_unavailable"})
+	if err != nil || !synopsis.Available() || synopsis.SchemaVersion != topologySynopsisSchemaVersionV2 || synopsis.NodeCount == 0 || synopsis.EdgeCount == 0 {
+		s.recordTopologyRouteDecision(TraversalRouteDecision{
+			Mode:   topologyRouteModeIncumbent,
+			Reason: topologyRouteReasonSynopsisUnavailable,
+		})
 		return false
 	}
 	// v1 freezes a 1000-per-mille limit, so this overflow-safe comparison is
 	// exactly edge_count <= node_count. Validation rejects any other threshold
 	// until a separately versioned estimator defines its arithmetic.
-	if candidateAuthorized && (synopsis.EstimatorVersion != estimatorVersion || maximumEdgeToNodeRatioPerMille != 1000 || synopsis.EdgeCount > synopsis.NodeCount) {
-		s.recordTopologyRouteDecision(TraversalRouteDecision{Mode: "incumbent", Reason: "topology_estimate_rejected"})
+	if candidateAuthorized && (synopsis.EstimatorVersion != estimatorVersion || maximumEdgeToNodeRatioPerMille != topologyRouteDecisionMaximumRatioPerMille || synopsis.EdgeCount > synopsis.NodeCount) {
+		s.recordTopologyRouteDecision(TraversalRouteDecision{
+			Mode:   topologyRouteModeIncumbent,
+			Reason: topologyRouteReasonEstimateRejected,
+		})
 		return false
 	}
 	keyMaterial := fmt.Sprintf("%d|%d|%d|%s|%s|%s|%d|%d", cache.owner, graphID, cache.generation, shape.Fingerprint, parametersFingerprint, policyIdentity, synopsis.Epoch, synopsis.CurrentMutationEpoch)
@@ -140,23 +218,38 @@ func (s *transaction) topologyRouteDecision(graphID int32, shape TraversalShape,
 	key := hex.EncodeToString(digest[:])
 	if _, found := cache.entries[key]; found {
 		if candidateAuthorized {
-			s.recordTopologyRouteDecision(TraversalRouteDecision{Mode: "candidate", Reason: "topology_route_candidate_hit"})
+			s.recordTopologyRouteDecision(TraversalRouteDecision{
+				Mode:   topologyRouteModeCandidate,
+				Reason: topologyRouteReasonCandidateHit,
+			})
 			return true
 		}
-		s.recordTopologyRouteDecision(TraversalRouteDecision{Mode: "incumbent", Reason: "topology_route_shadow_hit"})
+		s.recordTopologyRouteDecision(TraversalRouteDecision{
+			Mode:   topologyRouteModeIncumbent,
+			Reason: topologyRouteReasonShadowHit,
+		})
 		return false
 	}
 	if firstUseAuthorized {
-		s.recordTopologyRouteDecision(TraversalRouteDecision{Mode: "candidate", Reason: "topology_route_first_use_candidate"})
+		s.recordTopologyRouteDecision(TraversalRouteDecision{
+			Mode:   topologyRouteModeCandidate,
+			Reason: topologyRouteReasonFirstUseCandidate,
+		})
 		return true
 	}
-	entryBytes := len(key) + len(shape.Fingerprint) + len(policyIdentity) + 64
+	entryBytes := len(key) + len(shape.Fingerprint) + len(policyIdentity) + topologyRouteDecisionEntryOverheadBytes
 	if entryBytes > topologyRouteDecisionMaximumEntry || len(cache.entries) == topologyRouteDecisionMaximumEntries || cache.bytes+entryBytes > topologyRouteDecisionMaximumBytes {
-		s.recordTopologyRouteDecision(TraversalRouteDecision{Mode: "incumbent", Reason: "topology_route_capacity"})
+		s.recordTopologyRouteDecision(TraversalRouteDecision{
+			Mode:   topologyRouteModeIncumbent,
+			Reason: topologyRouteReasonCapacity,
+		})
 		return false
 	}
 	cache.entries[key] = struct{}{}
 	cache.bytes += entryBytes
-	s.recordTopologyRouteDecision(TraversalRouteDecision{Mode: "incumbent", Reason: "topology_route_shadow_miss"})
+	s.recordTopologyRouteDecision(TraversalRouteDecision{
+		Mode:   topologyRouteModeIncumbent,
+		Reason: topologyRouteReasonShadowMiss,
+	})
 	return false
 }

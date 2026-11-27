@@ -3,124 +3,130 @@ package pg
 import (
 	"context"
 	"errors"
-	"fmt"
 
-	"github.com/specterops/dawgs/cypher/models/pgsql/translate"
+	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/query"
 )
 
-// liveQuery executes a mutable builder against its leased transaction and graph resolver.
+// liveQuery retains typed builder state and caller dispatch without a private transaction.
 type liveQuery struct {
-	// ctx bounds builder preparation, execution, and cursor delivery.
+	// ctx bounds cursor delegates by their owning operation lifetime.
 	ctx context.Context
 
-	// tx owns the connection and optional explicit PostgreSQL transaction.
-	tx *transaction
+	// execute sends the built syntax to the original caller's execution path.
+	execute func(*cypher.RegularQuery, bool) builderExecutionResult
 
-	// graphIDResolver resolves the currently selected graph before compilation.
-	graphIDResolver func() (int32, error)
+	// around retains the batch mutation runner through building, consumption and close.
+	around func(func() error) error
 
-	// queryBuilder accumulates criteria before each execution is prepared.
+	// queryBuilder owns criteria accumulated before lazy execution.
 	queryBuilder *query.Builder
 
-	// budgetedCompact records whether the current builder execution owns compact-search lifecycle rules.
+	// budgetedCompact selects the compact cursor for the most recent execution.
 	budgetedCompact bool
+
+	// retainResultError lets supplied execution observe failures when a result closes.
+	retainResultError bool
 }
 
-func newLiveQuery(ctx context.Context, tx *transaction, graphIDResolver func() (int32, error)) liveQuery {
+// newLiveQuery binds a builder to its native transaction and lazy graph resolver.
+func newLiveQuery(ctx context.Context, owner *transaction, graphIDResolver func() (int32, error)) liveQuery {
 	return liveQuery{
-		ctx:             ctx,
-		tx:              tx,
-		graphIDResolver: graphIDResolver,
-		queryBuilder:    query.NewBuilder(nil),
+		ctx: ctx,
+		execute: func(syntax *cypher.RegularQuery, allShortestPaths bool) builderExecutionResult {
+			return owner.executeBuilderQuery(syntax, graphIDResolver, allShortestPaths)
+		},
+		queryBuilder: query.NewBuilder(nil),
 	}
 }
 
-// runRegularQuery executes one prepared builder query with snapshot ownership when compact search qualifies.
-func (s *liveQuery) runRegularQuery(allShortestPaths bool) (result graph.Result) {
+// newSuppliedLiveQuery shares builder mechanics while retaining an optional caller-owned unit.
+func newSuppliedLiveQuery(ctx context.Context, execute func(*cypher.RegularQuery) graph.Result, around func(func() error) error) liveQuery {
+	return liveQuery{
+		ctx: ctx,
+		execute: func(syntax *cypher.RegularQuery, _ bool) builderExecutionResult {
+			return builderExecutionResult{
+				result: execute(syntax),
+			}
+		},
+		around:            around,
+		queryBuilder:      query.NewBuilder(nil),
+		retainResultError: true,
+	}
+}
+
+// NewNodeQuery constructs a lazy node builder that always uses supplied AST execution.
+// Construction acquires no resources or metadata; the caller owns admission,
+// graph selection, SQL and result lifetime. The builder never begins or commits SQL.
+func NewNodeQuery(ctx context.Context, execute func(*cypher.RegularQuery) graph.Result) graph.NodeQuery {
+	return &nodeQuery{
+		liveQuery: newSuppliedLiveQuery(ctx, execute, nil),
+	}
+}
+
+// NewRelationshipQuery constructs a lazy relationship builder with caller AST dispatch.
+// Every operation, including shortest paths, updates and deletes, retains execute.
+// Construction performs no SQL and the builder owns no independent commit unit.
+func NewRelationshipQuery(ctx context.Context, execute func(*cypher.RegularQuery) graph.Result) graph.RelationshipQuery {
+	return &relationshipQuery{
+		liveQuery: newSuppliedLiveQuery(ctx, execute, nil),
+	}
+}
+
+// runRegularQuery builds typed syntax without rendering it as an execution format.
+func (s *liveQuery) runRegularQuery(allShortestPaths bool) graph.Result {
 	s.budgetedCompact = false
-	if s.tx.compactSearch != nil {
-		return graph.NewErrorResult(fmt.Errorf("close the active compact-search result before executing another query"))
-	}
-
-	if regularQuery, err := s.queryBuilder.Build(allShortestPaths); err != nil {
-		return graph.NewErrorResult(err)
-	} else if prepared, err := prepareRegularQuery(regularQuery); err != nil {
+	if syntax, err := s.queryBuilder.Build(allShortestPaths); err != nil {
 		return graph.NewErrorResult(err)
 	} else {
-		compactSearch := false
-		if allShortestPaths && OptimizedTranslationEnabled() {
-			if translationQuery, err := prepared.translationQuery(); err != nil {
-				return graph.NewErrorResult(err)
-			} else {
-				compactSearch = translate.UsesBudgetedAllShortestPaths(translationQuery)
-			}
-
-			if s.tx.tx != nil && !stableSnapshotIsolation(s.tx.isolation) {
-				compactSearch = false
-			}
-		}
-
-		if compactSearch {
-			if scope, err := s.tx.beginCompactSearchQuery(); err != nil {
-				return graph.NewErrorResult(err)
-			} else if scope != nil {
-				defer func() { result = scope.wrapResult(result) }()
-			}
-			s.budgetedCompact = true
-		}
-
-		if graphID, err := s.graphIDResolver(); err != nil {
-			return graph.NewErrorResult(err)
-		} else if err := s.tx.beginTraversalBudgetForQuery(prepared.query, compactSearch); err != nil {
-			return graph.NewErrorResult(err)
-		} else if err := s.tx.serviceKinds(); err != nil {
-			return graph.NewErrorResult(err)
-		} else if compiled, err := s.tx.schemaManager.compileWithMapperAndCompactSearch(s.ctx, prepared.source, prepared.parameters, graphID, &prepared.identity, prepared.translationQuery, s.tx.kindMapper, compactSearch); err != nil {
-			return graph.NewErrorResult(err)
-		} else {
-			s.tx.invalidateTopologyRouteDecisions()
-			return s.tx.raw(commentRegularQuery(prepared.commentSource, compiled.statement), compiled.bindings)
-		}
+		execution := s.execute(syntax, allShortestPaths)
+		s.budgetedCompact = execution.compact
+		return execution.result
 	}
 }
 
-// Query applies final builder criteria and releases the delegated result before returning.
-func (s *liveQuery) Query(delegate func(results graph.Result) error, finalCriteria ...graph.Criteria) error {
-	s.queryBuilder.Apply(finalCriteria...)
+// run retains the caller's optional unit until the result and delegate have finished.
+func (s *liveQuery) run(allShortestPaths bool, delegate func(graph.Result) error, criteria []graph.Criteria) error {
+	work := func() (operationErr error) {
+		s.queryBuilder.Apply(criteria...)
+		result := s.runRegularQuery(allShortestPaths)
+		retainResultError := s.retainResultError || s.budgetedCompact
+		defer func() {
+			result.Close()
+			if retainResultError {
+				if err := result.Error(); err != nil && !errors.Is(operationErr, err) {
+					operationErr = errors.Join(operationErr, err)
+				}
+			}
+		}()
 
-	if result := s.runRegularQuery(false); result.Error() != nil {
-		return result.Error()
-	} else {
-		defer result.Close()
+		if err := result.Error(); err != nil {
+			return err
+		}
 
 		return delegate(result)
 	}
-}
-
-// QueryAllShortestPaths drains final compact-search errors after the delegate releases its result.
-func (s *liveQuery) QueryAllShortestPaths(delegate func(results graph.Result) error, finalCriteria ...graph.Criteria) error {
-	s.queryBuilder.Apply(finalCriteria...)
-
-	if result := s.runRegularQuery(true); result.Error() != nil {
-		return result.Error()
-	} else {
-		defer result.Close()
-
-		budgetedCompact := s.budgetedCompact
-		delegateError := delegate(result)
-		if budgetedCompact {
-			result.Close()
-			return errors.Join(delegateError, result.Error())
-		}
-
-		return delegateError
+	if s.around != nil {
+		return s.around(work)
 	}
+
+	return work()
 }
 
+// Query builds and consumes one typed result through the original caller's execution.
+func (s *liveQuery) Query(delegate func(graph.Result) error, finalCriteria ...graph.Criteria) error {
+	return s.run(false, delegate, finalCriteria)
+}
+
+// QueryAllShortestPaths preserves the typed all-shortest path marker through execution.
+func (s *liveQuery) QueryAllShortestPaths(delegate func(graph.Result) error, finalCriteria ...graph.Criteria) error {
+	return s.run(true, delegate, finalCriteria)
+}
+
+// exec closes mutation results before returning their terminal execution error.
 func (s *liveQuery) exec(finalCriteria ...graph.Criteria) error {
-	return s.Query(func(results graph.Result) error {
-		return results.Error()
+	return s.Query(func(result graph.Result) error {
+		return result.Error()
 	}, finalCriteria...)
 }

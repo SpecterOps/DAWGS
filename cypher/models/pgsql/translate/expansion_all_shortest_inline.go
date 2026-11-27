@@ -248,10 +248,10 @@ func (s *ExpansionBuilder) buildInlinePredecessorDAGRoot(mode inlinePredecessorD
 		var scope pgsql.Expression = pgsql.NewBinaryExpression(
 			pgsql.CompoundIdentifier{alias, pgsql.ColumnGraphID}, pgsql.OperatorEquals, pgsql.NewLiteral(s.graphID, pgsql.Int4),
 		)
-		if len(expansionModel.RelationshipKindIDs) > 0 {
+		if kinds := expansionModel.shortestPathKindIDs(); len(kinds) > 0 {
 			scope = pgsql.OptionalAnd(scope, pgsql.NewBinaryExpression(
 				pgsql.CompoundIdentifier{alias, pgsql.ColumnKindID}, pgsql.OperatorEquals,
-				pgsql.NewAnyExpressionHinted(pgsql.NewLiteral(append([]int16(nil), expansionModel.RelationshipKindIDs...), pgsql.Int2Array)),
+				pgsql.NewAnyExpressionHinted(pgsql.NewLiteral(append([]int16(nil), kinds...), pgsql.Int2Array)),
 			))
 		}
 		return scope
@@ -754,7 +754,7 @@ func (s *ExpansionBuilder) buildInlinePredecessorDAGRoot(mode inlinePredecessorD
 		pgsql.CompoundIdentifier{validatedEndpoints, expansionTerminalID},
 		pgsql.NewLiteral(int64(1), pgsql.Int4),
 		pgsql.NewLiteral(expansionModel.Options.MaxDepth.Value, pgsql.Int4),
-		pgsql.NewLiteral(append([]int16(nil), expansionModel.RelationshipKindIDs...), pgsql.Int2Array),
+		pgsql.NewLiteral(append([]int16(nil), expansionModel.shortestPathKindIDs()...), pgsql.Int2Array),
 		pgsql.NewLiteral(s.traversalStep.Direction == graph.DirectionInbound, pgsql.Boolean),
 	}
 	if mode.oneWitness {

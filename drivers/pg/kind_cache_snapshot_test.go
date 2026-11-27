@@ -72,7 +72,9 @@ func TestKindMapperStableCatalogReconciliationFailure(t *testing.T) {
 		isolation:     pgx.RepeatableRead,
 	}
 	mapper := &transactionKindMapper{
-		tx:       tx,
+		source: metadataTransaction{
+			transaction: tx,
+		},
 		snapshot: manager.kindCache.current.Load(),
 	}
 	tx.kindMapper = mapper

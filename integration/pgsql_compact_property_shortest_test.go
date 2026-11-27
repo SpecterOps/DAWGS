@@ -214,14 +214,14 @@ func TestPostgreSQLCompactPropertyShortestSelfPairErrors(t *testing.T) {
 	require.NotNil(t, family.Fixture)
 
 	var (
-		nodeKinds, edgeKinds = cypherTemplateKinds([]cypherTemplateFile{corpus})
-		session              = Open(t, Options{
+		declaredKinds = cypherTemplateKinds([]cypherTemplateFile{corpus})
+		session       = Open(t, Options{
 			RequireDriver:        pg.DriverName,
 			SkipIfNoConnection:   true,
 			SkipIfDriverMismatch: true,
 			CleanupMode:          CleanupGraph,
-			ExtraNodeKinds:       nodeKinds,
-			ExtraEdgeKinds:       edgeKinds,
+			ExtraNodeKinds:       declaredKinds.nodes,
+			ExtraEdgeKinds:       declaredKinds.edges,
 		})
 		pgDriver         = session.DB.(*pg.Driver)
 		defaultGraph, ok = pgDriver.DefaultGraph()
@@ -323,16 +323,16 @@ func TestPostgreSQLCompactPropertyShortestSelfPairErrors(t *testing.T) {
 // are committed before each read so the query can own its snapshot lifetime.
 func TestPostgreSQLCompactPropertyShortestDefaultQueries(t *testing.T) {
 	var (
-		corpus               = loadCompactPropertyShortestCorpus(t)
-		expectedVariants     = requireCompactPropertyShortestInventory(t, corpus)
-		nodeKinds, edgeKinds = cypherTemplateKinds([]cypherTemplateFile{corpus})
-		session              = Open(t, Options{
+		corpus           = loadCompactPropertyShortestCorpus(t)
+		expectedVariants = requireCompactPropertyShortestInventory(t, corpus)
+		declaredKinds    = cypherTemplateKinds([]cypherTemplateFile{corpus})
+		session          = Open(t, Options{
 			RequireDriver:        pg.DriverName,
 			SkipIfNoConnection:   true,
 			SkipIfDriverMismatch: true,
 			CleanupMode:          CleanupGraph,
-			ExtraNodeKinds:       nodeKinds,
-			ExtraEdgeKinds:       edgeKinds,
+			ExtraNodeKinds:       declaredKinds.nodes,
+			ExtraEdgeKinds:       declaredKinds.edges,
 		})
 		previous = pg.SetOptimizedTranslation(true)
 	)

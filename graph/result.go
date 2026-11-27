@@ -51,17 +51,35 @@ type Cursor[T any] interface {
 	Chan() chan T
 }
 
+// ResultMarshaller converts a result's current row into a cursor value.
 type ResultMarshaller[T any] func(scanner Result) (T, error)
 
+// ResultIterator delivers decoded result rows through a cancellable cursor.
+// Close joins its producer before the enclosing operation releases resources.
 type ResultIterator[T any] struct {
-	ctx        context.Context
-	result     Result
+	// ctx bounds delivery when the consumer cancels or stops reading.
+	ctx context.Context
+
+	// result supplies the row stream and owns its decoding resources.
+	result Result
+
+	// cancelFunc stops delivery before the result is closed.
 	cancelFunc func()
-	valueC     chan T
+
+	// valueC delivers each decoded value to the consumer.
+	valueC chan T
+
+	// done closes after the cursor producer stops accessing the result.
+	done chan struct{}
+
+	// marshaller converts the current row into the cursor's value type.
 	marshaller ResultMarshaller[T]
-	error      error
+
+	// err retains a decoding or delivery failure from the producer.
+	err error
 }
 
+// NewResultIterator starts a producer for decoded rows; the consumer must close the cursor.
 func NewResultIterator[T any](ctx context.Context, result Result, marshaller ResultMarshaller[T]) Cursor[T] {
 	var (
 		cursorCtx, cancelFunc = context.WithCancel(ctx)
@@ -70,6 +88,7 @@ func NewResultIterator[T any](ctx context.Context, result Result, marshaller Res
 			cancelFunc: cancelFunc,
 			result:     result,
 			valueC:     make(chan T),
+			done:       make(chan struct{}),
 			marshaller: marshaller,
 		}
 	)
@@ -78,39 +97,45 @@ func NewResultIterator[T any](ctx context.Context, result Result, marshaller Res
 	return resultIterator
 }
 
+// start delivers rows until exhaustion, decoding failure or canceled delivery.
 func (s *ResultIterator[T]) start() {
 	go func() {
+		defer close(s.done)
 		defer close(s.valueC)
 
 		for s.result.Next() {
 			if nextValue, err := s.marshaller(s.result); err != nil {
-				s.error = err
+				s.err = err
 				break
 			} else if !channels.Submit(s.ctx, s.valueC, nextValue) {
-				s.error = ErrContextTimedOut
+				s.err = ErrContextTimedOut
 				break
 			}
 		}
 	}()
 }
 
+// Error returns retained producer and underlying row-stream failures.
 func (s *ResultIterator[T]) Error() error {
 	if resultErr := s.result.Error(); resultErr != nil {
-		if s.error != nil {
-			return errors.Join(resultErr, s.error)
+		if s.err != nil {
+			return errors.Join(resultErr, s.err)
 		}
 
 		return resultErr
 	}
 
-	return s.error
+	return s.err
 }
 
+// Close cancels delivery, releases the result and joins its cursor producer.
 func (s *ResultIterator[T]) Close() {
 	s.cancelFunc()
 	s.result.Close()
+	<-s.done
 }
 
+// Chan returns the decoded-value channel, which closes when the producer stops.
 func (s *ResultIterator[T]) Chan() chan T {
 	return s.valueC
 }

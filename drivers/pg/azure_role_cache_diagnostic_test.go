@@ -84,10 +84,10 @@ func TestAzureRoleDiagnosticCacheReuse(t *testing.T) {
 				prepared, err := prepareRegularQuery(regular)
 				require.NoError(t, err)
 				require.True(t, prepared.identity.valid)
-				sql, _, err := manager.compileRegularQuery(context.Background(), prepared, 1)
+				compiled, err := manager.compileRegularQuery(context.Background(), prepared, 1)
 				require.NoError(t, err)
 				if id == 1 {
-					t.Logf("Cypher: %s\nSQL: %s", prepared.source, sql)
+					t.Logf("Cypher: %s\nSQL: %s", prepared.source, compiled.Statement)
 				}
 			}
 			stats := manager.compilationCache.Stats()
@@ -122,7 +122,7 @@ func BenchmarkAzureRoleDiagnostic(b *testing.B) {
 					if err != nil {
 						b.Fatal(err)
 					}
-					if _, _, err := manager.compileRegularQuery(context.Background(), prepared, 1); err != nil {
+					if _, err := manager.compileRegularQuery(context.Background(), prepared, 1); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -132,6 +132,7 @@ func BenchmarkAzureRoleDiagnostic(b *testing.B) {
 }
 
 // TestAzureRoleDiagnosticMissingKindPreventsReuse checks that an unresolved kind prevents unsafe role-query cache reuse.
+// TestAzureRoleDiagnosticMissingKindPreventsReuse checks that a missing kind prevents translation retention.
 func TestAzureRoleDiagnosticMissingKindPreventsReuse(t *testing.T) {
 	var (
 		manager = azureRoleDiagnosticManager()
@@ -144,7 +145,7 @@ func TestAzureRoleDiagnosticMissingKindPreventsReuse(t *testing.T) {
 		require.NoError(t, err)
 		prepared, err := prepareRegularQuery(regular)
 		require.NoError(t, err)
-		_, _, err = manager.compileWithMapper(context.Background(), prepared.source, prepared.parameters, 1, &prepared.identity, prepared.translationQuery, mapper)
+		_, err = manager.compileWithMapperOptions(context.Background(), prepared.source, prepared.parameters, 1, &prepared.identity, prepared.translationQuery, mapper, compilationOptions{})
 		require.NoError(t, err)
 	}
 	stats := manager.compilationCache.Stats()

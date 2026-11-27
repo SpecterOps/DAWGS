@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestQuotedKindsCatalogAndCaches checks that quoted labels and kinds round-trip through the catalog and cache.
 func TestQuotedKindsCatalogAndCaches(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 3, 8, nil)
 	setUpV2IntegrationGraph(t, driver)
@@ -34,11 +35,11 @@ func TestQuotedKindsCatalogAndCaches(t *testing.T) {
 			require.NoError(t, driver.ReadTransaction(ctx, func(tx graph.Transaction) error {
 				var result graph.Result
 				if compileText {
-					sql, params, err := driver.SchemaManager.compileText(ctx, query, nil, target.ID)
+					compiled, err := driver.SchemaManager.compileText(ctx, query, nil, target.ID)
 					if err != nil {
 						return err
 					}
-					result = tx.Raw(sql, params)
+					result = tx.Raw(compiled.Statement, compiled.Parameters)
 				} else {
 					result = tx.Query(query, nil)
 				}

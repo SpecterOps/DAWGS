@@ -17,7 +17,18 @@ type Result interface {
 	Close()
 }
 
+// resultScanner lets an owning result retain failures from the preferred scan entry point.
+type resultScanner interface {
+	// ScanResult maps the current row and retains any failure on its actual owner.
+	ScanResult(...any) error
+}
+
+// ScanNextResult maps the current row, retaining failures when the result owns scan tracking.
 func ScanNextResult(result Result, targets ...any) error {
+	if scanner, ok := result.(resultScanner); ok {
+		return scanner.ScanResult(targets...)
+	}
+
 	var (
 		nextTargetIdx = 0
 		mapper        = result.Mapper()

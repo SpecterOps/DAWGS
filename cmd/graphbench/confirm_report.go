@@ -21,6 +21,10 @@ import (
 // confirmationReportVersion identifies the JSON schema emitted by confirmation reports.
 const confirmationReportVersion = 4
 
+// legacyTopologyCacheFlag distinguishes captures produced by the retired
+// client-cache runner from captures of SQL on the same binary.
+const legacyTopologyCacheFlag = "postgres-topology-cache"
+
 // ConfirmationOptions selects the paired artifacts, cases, confidence level, and bootstrap seed used for confirmation.
 type ConfirmationOptions struct {
 	// Seed controls deterministic random sampling.
@@ -501,7 +505,7 @@ var (
 	volatilePlanIDs = regexp.MustCompile(`'[0-9]+'::bigint`)
 
 	// volatilePlanLine matches resource and timing summary lines excluded from structural plan-shape hashes.
-	volatilePlanLine = regexp.MustCompile(`^(?:Buffers|Planning Time|Execution Time):`)
+	volatilePlanLine = regexp.MustCompile(`^(?:Buffers|Heap Fetches|Planning(?: Time)?|Execution Time):`)
 )
 
 // postgresPlanShapeSHA256 hashes structural EXPLAIN lines after removing costs, runtime counters, transient IDs, and timing details; confirmation compares plan shape without treating volatile measurements as structural changes.
@@ -579,7 +583,9 @@ func effectiveTreatmentIdentity(records []CaseResult) string {
 	}
 	identity := []string{"binary=" + records[0].Environment.BinarySHA256}
 	for _, argument := range records[0].Environment.Invocation {
-		if strings.Contains(argument, "postgres-force-shortest-executor") ||
+		if strings.Contains(argument, legacyTopologyCacheFlag) ||
+			strings.Contains(argument, flagPostgresRuntimePool) ||
+			strings.Contains(argument, "postgres-force-shortest-executor") ||
 			strings.Contains(argument, "postgres-force-expansion-strategy") ||
 			strings.Contains(argument, "postgres-expansion-orientation") ||
 			strings.Contains(argument, "reference-arm") {

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"maps"
 	"sync"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -156,6 +155,14 @@ func newSchemaManagerWithOptionsAndProvider(pool *pgxpool.Pool, graphQueryMemory
 	}
 }
 
+// Close releases this manager's owned parse and compilation caches after callers
+// have quiesced operations. It is idempotent and closes no connection pool,
+// admission policy or caller-provided cache provider.
+func (s *SchemaManager) Close() {
+	s.parseCache.Close()
+	s.compilationCache.Close()
+}
+
 // cypherTranslationCacheForConnection selects a cache for conn. A missing
 // provider or a nil cache is an intentional uncached fallback.
 func (s *SchemaManager) cypherTranslationCacheForConnection(conn *pgx.Conn) CypherTranslationCache {
@@ -170,7 +177,7 @@ func (s *SchemaManager) cypherTranslationCacheForConnection(conn *pgx.Conn) Cyph
 func (s *SchemaManager) WriteTransaction(ctx context.Context, txDelegate graph.TransactionDelegate, options ...graph.TransactionOption) error {
 	if cfg, err := renderConfig(batchWriteSize, readWriteTxOptions, options); err != nil {
 		return err
-	} else if conn, err := s.pool.Acquire(ctx); err != nil {
+	} else if conn, err := acquireSQLConnection(ctx, s.pool, nil); err != nil {
 		return err
 	} else {
 		defer conn.Release()
@@ -179,7 +186,6 @@ func (s *SchemaManager) WriteTransaction(ctx context.Context, txDelegate graph.T
 			return err
 		} else {
 			defer tx.Close()
-
 			if err := txDelegate(tx); err != nil {
 				return err
 			}
@@ -205,28 +211,49 @@ func (s *SchemaManager) invalidateKindTranslations() {
 // Fetch explicitly reloads committed metadata on a safe autocommit connection.
 // Bootstrap bypasses automatic servicing, so pending requests cause only one fetch.
 func (s *SchemaManager) Fetch(ctx context.Context) error {
-	// A failed lease is still an outstanding request to resynchronize metadata.
-	s.kindCache.invalidate()
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
+	if err := sqlPoolAccessError(poolRuntimeFor(s.pool), nil); err != nil {
 		return err
 	}
-	defer conn.Release()
-	wrapper := &transaction{ctx: ctx, conn: conn, schemaManager: s, queryExecMode: pgx.QueryExecModeSimpleProtocol}
-	wrapper.kindMapper = &transactionKindMapper{tx: wrapper, snapshot: s.kindCache.current.Load()}
+
+	// A failed lease is still an outstanding request to resynchronize metadata.
+	s.kindCache.invalidate()
+	if connection, err := acquireSQLConnection(ctx, s.pool, nil); err != nil {
+		return err
+	} else {
+		defer connection.Release()
+
+		wrapper := &transaction{
+			ctx:           ctx,
+			conn:          connection,
+			schemaManager: s,
+			queryExecMode: pgx.QueryExecModeSimpleProtocol,
+		}
+		wrapper.kindMapper = &transactionKindMapper{
+			source: metadataTransaction{
+				transaction: wrapper,
+			},
+			snapshot: s.kindCache.current.Load(),
+		}
+
+		return s.refreshKindCatalog(ctx, wrapper.kindMapper)
+	}
+}
+
+// refreshKindCatalog shares forced catalog replacement between native and supplied SQL owners.
+func (s *SchemaManager) refreshKindCatalog(ctx context.Context, mapper *transactionKindMapper) error {
 	if err := s.kindCache.lockRefresh(ctx); err != nil {
 		return err
 	}
 	defer s.kindCache.unlockRefresh()
+
 	s.kindCache.fence()
 	for {
-		installed, err := wrapper.reloadKinds(true)
-		if err != nil {
+		if installed, err := mapper.reload(true); err != nil {
 			return err
-		}
-		if installed {
+		} else if installed {
 			return nil
 		}
+
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -268,7 +295,7 @@ func (s *SchemaManager) MapKinds(ctx context.Context, kinds graph.Kinds) ([]int1
 func (s *SchemaManager) ReadTransaction(ctx context.Context, txDelegate graph.TransactionDelegate, options ...graph.TransactionOption) error {
 	if cfg, err := renderConfig(batchWriteSize, readOnlyTxOptions, options); err != nil {
 		return err
-	} else if conn, err := s.pool.Acquire(ctx); err != nil {
+	} else if conn, err := acquireSQLConnection(ctx, s.pool, nil); err != nil {
 		return err
 	} else {
 		defer conn.Release()
@@ -384,7 +411,7 @@ func (s *SchemaManager) AssertKinds(ctx context.Context, kinds graph.Kinds) ([]i
 
 // SelectGraph resolves an existing graph without creating or reconciling schema.
 func (s *SchemaManager) SelectGraph(tx graph.Transaction, name string) (model.Graph, error) {
-	return query.On(tx).SelectGraphByName(name)
+	return query.On(metadataTransaction{tx.(*transaction)}).SelectGraphByName(name)
 }
 
 // setDefaultGraph caches the first successfully resolved default graph and ignores later attempts to replace it.
@@ -407,7 +434,7 @@ func (s *SchemaManager) setDefaultGraph(defaultGraph model.Graph, schema graph.G
 func (s *SchemaManager) SetDefaultGraph(ctx context.Context, schema graph.Graph) error {
 	return s.ReadTransaction(ctx, func(tx graph.Transaction) error {
 		// Validate the schema if the graph already exists in the database
-		if graphModel, err := query.On(tx).SelectGraphByName(schema.Name); err != nil {
+		if graphModel, err := query.On(metadataTransaction{tx.(*transaction)}).SelectGraphByName(schema.Name); err != nil {
 			return err
 		} else {
 			s.setDefaultGraph(graphModel, schema)
@@ -439,30 +466,14 @@ func (s *SchemaManager) DefaultGraph() (model.Graph, bool) {
 
 // assertGraph creates or validates schema while the caller holds the metadata write lock.
 func (s *SchemaManager) assertGraph(tx graph.Transaction, schema graph.Graph) (model.Graph, error) {
-	var assertedGraph model.Graph
-
-	// Validate the schema if the graph already exists in the database
-	if definition, err := query.On(tx).SelectGraphByName(schema.Name); err != nil {
-		// ErrNoRows is ignored as it signifies that this graph must be created
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return model.Graph{}, err
-		}
-
-		if newDefinition, err := query.On(tx).CreateGraph(schema); err != nil {
-			return model.Graph{}, err
-		} else {
-			assertedGraph = newDefinition
-		}
-	} else if assertedDefinition, err := query.On(tx).AssertGraph(schema, definition); err != nil {
+	if assertedGraph, err := reconcileGraph(metadataTransaction{
+		transaction: tx.(*transaction),
+	}, schema); err != nil {
 		return model.Graph{}, err
 	} else {
-		// Graph existed and may have been updated
-		assertedGraph = assertedDefinition
+		s.graphs[schema.Name] = assertedGraph
+		return assertedGraph, nil
 	}
-
-	// Cache the graph definition and return it
-	s.graphs[schema.Name] = assertedGraph
-	return assertedGraph, nil
 }
 
 // AssertGraph explicitly reconciles schema, even when the graph was previously cached.
@@ -476,34 +487,11 @@ func (s *SchemaManager) AssertGraph(tx graph.Transaction, schema graph.Graph) (m
 func (s *SchemaManager) assertSchema(tx graph.Transaction, schema graph.Schema) error {
 	s.schemaDDL.Lock()
 	defer s.schemaDDL.Unlock()
-	if err := query.On(tx).CreateSchema(); err != nil {
-		return err
-	}
 
-	// Schema assertion may follow an external reset. Validate its private catalog
-	// view after creating storage rather than trusting stale positive entries.
 	owner := tx.(*transaction)
-	epoch := s.kindCache.current.Load().epoch
-	started := time.Now()
-	kinds, err := query.On(metadataTransaction{owner}).SelectKinds()
-	owner.recordKindWork("kind_refresh", started)
-	if err != nil {
-		return err
-	}
-	ids := make(map[int16]graph.Kind, len(kinds))
-	for kind, id := range kinds {
-		ids[id] = kind
-	}
-	owner.kindMapper.snapshot = &kindSnapshot{kinds: kinds, ids: ids, epoch: epoch, loaded: true}
-	owner.kindMapper.privateCatalog = true
-
-	for _, graphSchema := range schema.Graphs {
-		if _, err := tx.(*transaction).kindMapper.AssertKinds(tx.(*transaction).ctx, append(append(graph.Kinds{}, graphSchema.Nodes...), graphSchema.Edges...)); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return assertSchemaStorage(metadataTransaction{
+		transaction: owner,
+	}, owner.kindMapper, owner.ctx, schema)
 }
 
 // AssertSchema creates base storage and defines kinds required by every graph in schema.

@@ -2132,6 +2132,30 @@
         "query": "match (s)-[:Okta_MemberOf|Okta_HasRoleAssignment*1..3]->(t) where s.name = 'root' set t.selected = true",
         "fitness": 5
       }
+    },
+    {
+      "name": "Parameterized pagination before SET",
+      "type": "string_match",
+      "details": {
+        "query": "match (n:NodeKind1) with n order by n.x asc skip $page_skip limit $page_limit set n.selected = true return n",
+        "fitness": -1
+      }
+    },
+    {
+      "name": "Parameterized pagination before CREATE",
+      "type": "string_match",
+      "details": {
+        "query": "match (n:NodeKind1) with n order by n.x asc skip $page_skip limit $page_limit create (:NodeKind2 {x: n.x})",
+        "fitness": 4
+      }
+    },
+    {
+      "name": "Inbound unknown shortest path mutation",
+      "type": "string_match",
+      "details": {
+        "query": "match p = shortestPath((a)<-[:DAWGSMissingFallbackLink*1..4]-(b)) where id(a) = 1 and id(b) = 2 set a.selected = true return length(p)",
+        "fitness": 10
+      }
     }
   ]
 }

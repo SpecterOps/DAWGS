@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestUnknownKindsRemainUnregisteredAndRecompile checks that reads avoid registration and recompile after an explicit kind insert.
 func TestUnknownKindsRemainUnregisteredAndRecompile(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 3, 8, nil)
 	setUpV2IntegrationGraph(t, driver)
@@ -38,7 +39,7 @@ func TestUnknownKindsRemainUnregisteredAndRecompile(t *testing.T) {
 	require.True(t, ok)
 	for i := 0; i < 2; i++ {
 		assertCount(0)
-		_, _, err := driver.SchemaManager.compileText(ctx, query, nil, graphTarget.ID)
+		_, err := driver.SchemaManager.compileText(ctx, query, nil, graphTarget.ID)
 		require.NoError(t, err)
 	}
 	var count int64
@@ -69,10 +70,10 @@ func TestUnknownKindsRemainUnregisteredAndRecompile(t *testing.T) {
 		}))
 	})
 	assertCount(1)
-	sql, params, err := driver.SchemaManager.compileText(ctx, query, nil, graphTarget.ID)
+	compiled, err := driver.SchemaManager.compileText(ctx, query, nil, graphTarget.ID)
 	require.NoError(t, err)
 	require.NoError(t, driver.ReadTransaction(ctx, func(tx graph.Transaction) error {
-		result := tx.Raw(sql, params)
+		result := tx.Raw(compiled.Statement, compiled.Parameters)
 		defer result.Close()
 		require.True(t, result.Next())
 		var got int64

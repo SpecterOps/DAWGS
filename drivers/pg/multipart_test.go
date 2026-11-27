@@ -43,6 +43,7 @@ func newMultipartMockTransaction(t *testing.T, matchers ...pgxmock.QueryMatcher)
 	return &transaction{ctx: ctx, tx: pgxTx, schemaManager: manager}, mock
 }
 
+// multipartSQLMatcher checks stage roles without depending on generated temporary names.
 var multipartSQLMatcher = pgxmock.QueryMatcherFunc(func(expected, actual string) error {
 	prefix := map[string]string{
 		"materialize": "create temporary table pg_temp.",
@@ -55,6 +56,7 @@ var multipartSQLMatcher = pgxmock.QueryMatcherFunc(func(expected, actual string)
 	if !strings.HasPrefix(strings.ToLower(actual), prefix) {
 		return fmt.Errorf("expected %s SQL, received %q", expected, actual)
 	}
+
 	return nil
 })
 
@@ -134,27 +136,67 @@ WITH a
 CREATE (b {name: 'stage-beta', payload: $value})
 WITH a, b RETURN a.name, b.name, 'stage-final' AS phase, $value AS value`
 
+// TestMultipartWriteDetectionPreservesOrdinaryQueries classifies staged mutations without changing ordinary query execution.
 func TestMultipartWriteDetectionPreservesOrdinaryQueries(t *testing.T) {
-	require.False(t, hasMultipartWrites(nil))
-	for _, testCase := range []struct {
-		query  string
+	require.False(t, QueryNeedsStages(nil))
+	// writeScenario pairs Cypher input with its sequential-execution requirement.
+	type writeScenario struct {
+		// query supplies the syntax whose write boundaries are classified.
+		query string
+
+		// staged identifies mutations that need multiple SQL command snapshots.
 		staged bool
-	}{
-		{"CREATE (n) RETURN n", false},
-		{"MATCH (n) DELETE n RETURN count(*)", false},
-		{"MATCH (n) DELETE n DETACH DELETE n", false},
-		{"MATCH (n) SET n.x = 1 DELETE n RETURN count(*)", true},
-		{"MATCH (n) REMOVE n.x DELETE n", true},
-		{"CREATE (n) DELETE n", true},
-		{"MATCH (n) WITH n SET n.x = 1 DELETE n", true},
-		{"MATCH (n) WITH n RETURN n", false},
-		{"MATCH (n) WITH n CREATE (m) RETURN m", false},
-		{"CREATE (n) WITH n RETURN n", true},
-		{"MATCH (n) SET n.name = 'updated' WITH n RETURN n", true},
+	}
+
+	for _, testCase := range []writeScenario{
+		{
+			query:  "CREATE (n) RETURN n",
+			staged: false,
+		},
+		{
+			query:  "MATCH (n) DELETE n RETURN count(*)",
+			staged: false,
+		},
+		{
+			query:  "MATCH (n) DELETE n DETACH DELETE n",
+			staged: false,
+		},
+		{
+			query:  "MATCH (n) SET n.x = 1 DELETE n RETURN count(*)",
+			staged: true,
+		},
+		{
+			query:  "MATCH (n) REMOVE n.x DELETE n",
+			staged: true,
+		},
+		{
+			query:  "CREATE (n) DELETE n",
+			staged: true,
+		},
+		{
+			query:  "MATCH (n) WITH n SET n.x = 1 DELETE n",
+			staged: true,
+		},
+		{
+			query:  "MATCH (n) WITH n RETURN n",
+			staged: false,
+		},
+		{
+			query:  "MATCH (n) WITH n CREATE (m) RETURN m",
+			staged: false,
+		},
+		{
+			query:  "CREATE (n) WITH n RETURN n",
+			staged: true,
+		},
+		{
+			query:  "MATCH (n) SET n.name = 'updated' WITH n RETURN n",
+			staged: true,
+		},
 	} {
 		query, err := frontend.ParseCypher(frontend.NewContext(), testCase.query)
 		require.NoError(t, err)
-		require.Equal(t, testCase.staged, hasMultipartWrites(query), testCase.query)
+		require.Equal(t, testCase.staged, QueryNeedsStages(query), testCase.query)
 	}
 }
 
@@ -273,6 +315,7 @@ func TestMultipartExecutionFailuresPreventCommit(t *testing.T) {
 	}
 }
 
+// TestMultipartCompileFailuresExecuteNoWrites rejects malformed queries before any staged mutation.
 func TestMultipartCompileFailuresExecuteNoWrites(t *testing.T) {
 	t.Run("parse_failure", func(t *testing.T) {
 		owner, _ := newMultipartMockTransaction(t)
@@ -285,11 +328,48 @@ func TestMultipartCompileFailuresExecuteNoWrites(t *testing.T) {
 		owner, _ := newMultipartMockTransaction(t)
 		query, err := frontend.ParseCypher(frontend.NewContext(), "CREATE (n) WITH n RETURN unresolved")
 		require.NoError(t, err)
+
 		result := owner.queryMultipart(query, nil, 0, SQLGenerationProfile{})
 		require.False(t, result.Next())
 		require.Error(t, result.Error())
 		require.Nil(t, owner.stagedError)
 	})
+}
+
+// TestMultipartOpenTraversalRejectsUnsupportedExpressionBeforeMutation verifies
+// that SQL budget setup and route invalidation precede a multipart compile failure.
+func TestMultipartOpenTraversalRejectsUnsupportedExpressionBeforeMutation(t *testing.T) {
+	const (
+		stepKindID int16 = 1
+		source           = "MATCH (s)-[:Step*1..]->(t) SET s.flag=unsupportedFunction(s) WITH s RETURN s"
+	)
+	owner, mock := newMultipartMockTransaction(t)
+	owner.schemaManager.hasDefaultGraph = true
+	owner.schemaManager.defaultGraph.ID = operationTestGraphID
+	require.True(t, owner.schemaManager.kindCache.merge(map[graph.Kind]int16{graph.StringKind("Step"): stepKindID}, 0))
+	owner.kindMapper = &transactionKindMapper{
+		source: metadataTransaction{
+			transaction: owner,
+		},
+		snapshot: owner.schemaManager.kindCache.current.Load(),
+	}
+	owner.topologyRouteDecisions = newTopologyRouteDecisionCache()
+	owner.tx = multipartObservedTx{
+		Tx: owner.tx,
+		inspect: func(statement string, _ []any) {
+			require.Equal(t, initializeTraversalBudgetQuery, statement, "no mutation SQL can run")
+		},
+	}
+	mock.ExpectExec(initializeTraversalBudgetQuery).WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
+
+	result := owner.Query(source, nil)
+	defer result.Close()
+
+	require.Error(t, result.Error())
+	require.NotZero(t, owner.multipartSequence, "the error comes from the multipart path")
+	require.Nil(t, owner.stagedError, "no SQL stage was dispatched")
+	require.True(t, owner.topologyRouteDecisions.disabled)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 type multipartTestResult struct {
@@ -319,6 +399,7 @@ func (s *multipartTestResult) Close() {
 	}
 }
 
+// TestMultipartResultCleansUpOnExhaustionAndEarlyClose checks that temporary relations are released exactly once.
 func TestMultipartResultCleansUpOnExhaustionAndEarlyClose(t *testing.T) {
 	for _, earlyClose := range []bool{false, true} {
 		name := "exhaustion"
@@ -327,10 +408,21 @@ func TestMultipartResultCleansUpOnExhaustionAndEarlyClose(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			owner, mock := newMultipartMockTransaction(t)
-			source := &multipartTestResult{remaining: 2}
-			result := &stagedQueryResult{Result: source, owner: owner, tables: []string{`"pg_temp"."stage0"`, `"pg_temp"."stage1"`}}
+			source := &multipartTestResult{
+				remaining: 2,
+			}
+			result := &stagedQueryResult{
+				Result: source,
+				ctx:    owner.ctx,
+				executor: transactionSQL{
+					tx: owner,
+				},
+				failed: func(err error) { owner.stagedError = err },
+				tables: []string{`"pg_temp"."stage0"`, `"pg_temp"."stage1"`},
+			}
 			mock.ExpectExec(`drop table "pg_temp"."stage0", "pg_temp"."stage1"`).WillReturnResult(pgxmock.NewResult("DROP TABLE", 0))
 			require.True(t, result.Next())
+
 			if earlyClose {
 				result.Close()
 			} else {
@@ -340,6 +432,7 @@ func TestMultipartResultCleansUpOnExhaustionAndEarlyClose(t *testing.T) {
 			require.NoError(t, result.Error())
 			require.Nil(t, owner.stagedError)
 			require.Equal(t, 1, source.closed)
+
 			result.Close()
 			require.False(t, result.Next())
 			require.Equal(t, 1, source.closed, "cleanup must be idempotent")
@@ -347,11 +440,23 @@ func TestMultipartResultCleansUpOnExhaustionAndEarlyClose(t *testing.T) {
 	}
 }
 
+// TestMultipartResultPreservesLateFailureAndPreventsCommit retains drain failures across repeated close and commit.
 func TestMultipartResultPreservesLateFailureAndPreventsCommit(t *testing.T) {
 	owner, _ := newMultipartMockTransaction(t)
 	expected := errors.New("server failed while draining remaining rows")
-	source := &multipartTestResult{remaining: 2, closeErr: expected}
-	result := &stagedQueryResult{Result: source, owner: owner, tables: []string{"temporary_stage"}}
+	source := &multipartTestResult{
+		remaining: 2,
+		closeErr:  expected,
+	}
+	result := &stagedQueryResult{
+		Result: source,
+		ctx:    owner.ctx,
+		executor: transactionSQL{
+			tx: owner,
+		},
+		failed: func(err error) { owner.stagedError = err },
+		tables: []string{"temporary_stage"},
+	}
 	require.True(t, result.Next())
 	result.Close()
 	require.ErrorIs(t, result.Error(), expected)
@@ -360,11 +465,24 @@ func TestMultipartResultPreservesLateFailureAndPreventsCommit(t *testing.T) {
 	require.Equal(t, 1, source.closed)
 }
 
+// TestMultipartResultScanFailurePreventsCommitAndSurvivesClose keeps the first decode failure after cleanup.
 func TestMultipartResultScanFailurePreventsCommitAndSurvivesClose(t *testing.T) {
 	owner, _ := newMultipartMockTransaction(t)
 	expected := errors.New("decode failed after earlier stages completed")
-	source := &multipartTestResult{remaining: 1, scanErr: expected, closeErr: errors.New("secondary drain error")}
-	result := &stagedQueryResult{Result: source, owner: owner, tables: []string{"temporary_stage"}}
+	source := &multipartTestResult{
+		remaining: 1,
+		scanErr:   expected,
+		closeErr:  errors.New("secondary drain error"),
+	}
+	result := &stagedQueryResult{
+		Result: source,
+		ctx:    owner.ctx,
+		executor: transactionSQL{
+			tx: owner,
+		},
+		failed: func(err error) { owner.stagedError = err },
+		tables: []string{"temporary_stage"},
+	}
 	require.True(t, result.Next())
 	var value int64
 	require.ErrorIs(t, result.Scan(&value), expected)
@@ -374,11 +492,20 @@ func TestMultipartResultScanFailurePreventsCommitAndSurvivesClose(t *testing.T) 
 	require.ErrorIs(t, owner.Commit(), expected)
 }
 
+// TestMultipartResultCleanupFailurePreventsCommit rejects completion when staged relations cannot be removed.
 func TestMultipartResultCleanupFailurePreventsCommit(t *testing.T) {
 	owner, mock := newMultipartMockTransaction(t)
 	expected := errors.New("temporary relation cleanup failed")
 	mock.ExpectExec("drop table temporary_stage").WillReturnError(expected)
-	result := &stagedQueryResult{Result: &multipartTestResult{}, owner: owner, tables: []string{"temporary_stage"}}
+	result := &stagedQueryResult{
+		Result: &multipartTestResult{},
+		ctx:    owner.ctx,
+		executor: transactionSQL{
+			tx: owner,
+		},
+		failed: func(err error) { owner.stagedError = err },
+		tables: []string{"temporary_stage"},
+	}
 	require.False(t, result.Next())
 	require.ErrorIs(t, result.Error(), expected)
 	require.ErrorIs(t, owner.Commit(), expected)

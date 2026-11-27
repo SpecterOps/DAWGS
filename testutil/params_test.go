@@ -18,11 +18,41 @@ package testutil
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+// TestParamsExactIntegers checks exact tagged integer decoding at the signed 64-bit limits and rejects malformed values.
+func TestParamsExactIntegers(t *testing.T) {
+	var values Params
+	require.NoError(t, json.Unmarshal([]byte(`{"page":{"$type":"integer","value":"1"},"bounds":[{"$type":"integer","value":"9223372036854775807"},{"$type":"integer","value":"-9223372036854775808"}]}`), &values))
+	require.Equal(t, int64(1), values["page"])
+	require.Equal(t, []any{int64(math.MaxInt64), int64(math.MinInt64)}, values["bounds"])
+	for _, invalid := range []string{
+		`{"$type":"integer","value":"9223372036854775808"}`,
+		`{"$type":"integer","value":"1.5"}`,
+		`{"$type":"integer","value":1}`,
+		`{"$type":"integer"}`,
+		`{"$type":"integer","value":"1","extra":true}`,
+	} {
+		require.Error(t, json.Unmarshal([]byte(`{"page":`+invalid+`}`), &values))
+	}
+}
+
+// TestNormalizeJSONParameterNumbers preserves exact untagged numeric bindings for external fixtures.
+func TestNormalizeJSONParameterNumbers(t *testing.T) {
+	bindings := map[string]any{
+		"nested": []any{json.Number("9007199254740993"), json.Number("1.25e2")},
+	}
+	require.NoError(t, NormalizeJSONParameterNumbers(bindings))
+	require.Equal(t, []any{int64(9007199254740993), float64(125)}, bindings["nested"])
+
+	bindings["nested"] = []any{json.Number("9223372036854775808")}
+	require.ErrorContains(t, NormalizeJSONParameterNumbers(bindings), `property "nested": index 0: JSON integer outside signed 64-bit range`)
+}
 
 // TestParamsDecodesTaggedDatetime verifies tagged datetime values are parsed
 // recursively with nanosecond precision.

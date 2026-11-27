@@ -38,6 +38,12 @@ apply to plan capture and do not insert fixture entities.
 Tagged corpus datetimes normalize to a UTC fixed offset for equivalent instant
 comparisons on both backends.
 
+Parameterized paging fixtures use tagged decimal strings to retain exact
+signed 64-bit integer bindings. Shared templates cover those parameters,
+parameter and variable name collisions, and mutations with exact post-state
+assertions. The PostgreSQL compiler-mode checks run the same fixture
+assertions with both translation modes. [Corpus format](../integration/testdata/README.md)
+
 PostgreSQL integration tests require `pg_stat_statements` in `shared_preload_libraries`
 before the server starts. The CI PostgreSQL integration service configures this through
 `POSTGRES_INITDB_ARGS="--set=shared_preload_libraries=pg_stat_statements"` when initializing
@@ -66,6 +72,20 @@ Existing-graph GraphBench runs reject mutating cases and do not require
 fixture loading.
 PostgreSQL sessions remain read-write so temporary traversal
 workspaces use the same reset strategy as production.
+
+## Scoped PostgreSQL SQL tests
+
+The supplied-session and external consumer tests use session-local temporary
+tables and advisory locks. Set `CONNECTION_STRING` to the PostgreSQL target
+before running the scoped suite.
+
+```bash
+go test -vet=off -tags manual_integration -race -count=1 \
+  -run '^(TestSQLSessionPostgres|TestSessionMetadataPostgres|TestSQLConsumerPostgres)' -v ./drivers/pg
+```
+
+Run `TestSessionMetadataConcurrentPostgres` for concurrent catalog checks in a
+disposable schema. Those cases require database-level schema creation privileges.
 
 ## Multi-relationship expansion
 

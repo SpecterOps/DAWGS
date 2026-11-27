@@ -497,6 +497,41 @@ func TestFixedSuffixExpansionIDRowsUseStableFixtureIdentitiesAndPreserveDuplicat
 	t.Fatal("fixed_suffix_expansion_endpoint_ids case not found")
 }
 
+// TestLegacyFixedSuffixEndpointObservations verifies the legacy generated
+// fixed-suffix endpoint cases keep id_rows expectations with fixture-stable
+// head/terminal rows, per-case row counts, and stable observations across the
+// PostgreSQL and Neo4j execution modes.
+func TestLegacyFixedSuffixEndpointObservations(t *testing.T) {
+	corpus, err := loadScaleCorpus("../../benchmark/testdata/scale")
+	require.NoError(t, err)
+	expected := map[string]int{
+		"GFSE-D01-F010-sparse_endpoint_ids":       2,
+		"GFSE-D02-F100-sparse_endpoint_ids":       11,
+		"GFSE-D04-F010-half_payload_endpoint_ids": 6,
+		"GFSE-D08-F001-all_endpoint_ids":          2,
+		"GFSE-D16-F1000-sparse_endpoint_ids":      2,
+	}
+	found := 0
+	for _, testCase := range corpus.Cases {
+		count, ok := expected[testCase.Name]
+		if !ok {
+			continue
+		}
+		found++
+		t.Run(testCase.Name, func(t *testing.T) {
+			require.Equal(t, "id_rows", testCase.Expected.ResultKind)
+			require.Len(t, testCase.Expected.IDRows, count)
+			for _, row := range testCase.Expected.IDRows {
+				require.Equal(t, []string{"fse-head", "fse-terminal"}, row)
+			}
+			for _, mode := range []ExecutionMode{ModePostgresSQL, ModeNeo4j} {
+				require.True(t, newCaseResult(testCase, mode, testCase.Params).StableObservation)
+			}
+		})
+	}
+	require.Equal(t, len(expected), found)
+}
+
 // TestGeneratedSPI1InboundV1CorpusFreezesTrainingAndUnopenedHoldoutMatrices
 // verifies the preregistered canonical-witness cohort without executing or
 // inspecting any holdout timing. The contract binds exact generated topology,

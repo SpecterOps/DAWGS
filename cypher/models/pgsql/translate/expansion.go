@@ -2798,7 +2798,7 @@ func (s *ExpansionBuilder) buildCompactBoundShortestPathsRoot(functionName pgsql
 			pgsql.CompoundIdentifier{validatedEndpoints, expansionTerminalID},
 			pgsql.NewLiteral(expansionModel.Options.MinDepth.GetOr(1), pgsql.Int4),
 			pgsql.NewLiteral(maxDepth, pgsql.Int4),
-			pgsql.NewLiteral(append([]int16(nil), expansionModel.RelationshipKindIDs...), pgsql.Int2Array),
+			pgsql.NewLiteral(append([]int16(nil), expansionModel.shortestPathKindIDs()...), pgsql.Int2Array),
 			pgsql.NewLiteral(s.traversalStep.Direction == graph.DirectionInbound, pgsql.Boolean),
 		}
 	)

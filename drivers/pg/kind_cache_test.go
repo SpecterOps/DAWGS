@@ -86,7 +86,9 @@ func TestKindMapperTargetedMisses(t *testing.T) {
 		schemaManager: manager,
 	}
 	mapper := &transactionKindMapper{
-		tx:       tx,
+		source: metadataTransaction{
+			transaction: tx,
+		},
 		snapshot: manager.kindCache.current.Load(),
 	}
 	tx.kindMapper = mapper
@@ -112,10 +114,16 @@ func TestKindMapperTargetedMisses(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+// TestKindMapperResultMissIsMemoryOnly checks that decoding an unknown kind ID needs no SQL.
 func TestKindMapperResultMissIsMemoryOnly(t *testing.T) {
 	manager := testKindManager(t)
 	tx := &transaction{schemaManager: manager}
-	mapper := &transactionKindMapper{tx: tx, snapshot: manager.kindCache.current.Load()}
+	mapper := &transactionKindMapper{
+		source: metadataTransaction{
+			transaction: tx,
+		},
+		snapshot: manager.kindCache.current.Load(),
+	}
 	ctx := context.Background()
 	_, err := mapper.MapKindID(ctx, 7)
 	require.ErrorContains(t, err, "unable to map kind id: 7")
@@ -143,7 +151,9 @@ func TestKindMapperCommitFailureDoesNotPublish(t *testing.T) {
 		schemaManager: manager,
 	}
 	tx.kindMapper = &transactionKindMapper{
-		tx:       tx,
+		source: metadataTransaction{
+			transaction: tx,
+		},
 		snapshot: manager.kindCache.current.Load(),
 	}
 	failure := errors.New("commit failed")
@@ -189,7 +199,9 @@ func TestKindReloadFailureRetainsSnapshotAndRequest(t *testing.T) {
 		schemaManager: manager,
 	}
 	tx.kindMapper = &transactionKindMapper{
-		tx: tx,
+		source: metadataTransaction{
+			transaction: tx,
+		},
 	}
 	manager.kindCache.invalidate()
 	before := manager.kindCache.current.Load()
@@ -216,6 +228,7 @@ type benchmarkKindTransaction struct {
 
 func (benchmarkKindTransaction) Commit(context.Context) error { return nil }
 
+// BenchmarkKindMetadata measures cached, uncached, and transaction-local kind mappings.
 func BenchmarkKindMetadata(b *testing.B) {
 	for _, size := range []int{32, 715, 7150} {
 		b.Run(fmt.Sprint(size), func(b *testing.B) {
@@ -229,7 +242,12 @@ func BenchmarkKindMetadata(b *testing.B) {
 			cache := manager.kindCache
 			cache.replace(cache.current.Load(), cache.requested.Load(), kinds, false, func() {})
 			tx := &transaction{schemaManager: manager}
-			mapper := &transactionKindMapper{tx: tx, snapshot: manager.kindCache.current.Load()}
+			mapper := &transactionKindMapper{
+				source: metadataTransaction{
+					transaction: tx,
+				},
+				snapshot: manager.kindCache.current.Load(),
+			}
 			b.Run("wrapper", func(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
@@ -248,7 +266,15 @@ func BenchmarkKindMetadata(b *testing.B) {
 			})
 			b.Run("unchanged_commit", func(b *testing.B) {
 				b.ReportAllocs()
-				owner := &transaction{tx: benchmarkKindTransaction{}, kindMapper: &transactionKindMapper{tx: tx, snapshot: manager.kindCache.current.Load()}}
+				owner := &transaction{
+					tx: benchmarkKindTransaction{},
+					kindMapper: &transactionKindMapper{
+						source: metadataTransaction{
+							transaction: tx,
+						},
+						snapshot: manager.kindCache.current.Load(),
+					},
+				}
 				for i := 0; i < b.N; i++ {
 					owner.Commit()
 				}
@@ -282,10 +308,16 @@ func BenchmarkKindMetadata(b *testing.B) {
 	}
 }
 
+// TestKindMapperOverlaySurvivesCompatibleAdoptionAndFencesDestruction covers additive snapshot adoption and invalidation after destructive catalog changes.
 func TestKindMapperOverlaySurvivesCompatibleAdoptionAndFencesDestruction(t *testing.T) {
 	manager := testKindManager(t)
 	tx := &transaction{schemaManager: manager}
-	mapper := &transactionKindMapper{tx: tx, snapshot: manager.kindCache.current.Load()}
+	mapper := &transactionKindMapper{
+		source: metadataTransaction{
+			transaction: tx,
+		},
+		snapshot: manager.kindCache.current.Load(),
+	}
 	tx.kindMapper = mapper
 	private := graph.StringKind("Private")
 	mapper.learn(private, 7)
@@ -325,11 +357,20 @@ func TestKindCacheConflictingMappingsRequestReload(t *testing.T) {
 	}
 }
 
+// TestKindMapperSchemaCatalogDoesNotTrustSharedPositives requires kind lookups in a changed schema to use its own catalog.
 func TestKindMapperSchemaCatalogDoesNotTrustSharedPositives(t *testing.T) {
 	manager := testKindManager(t)
 	kind := graph.StringKind("Deleted")
 	manager.kindCache.merge(map[graph.Kind]int16{kind: 7}, 0)
-	mapper := &transactionKindMapper{tx: &transaction{schemaManager: manager}, snapshot: &kindSnapshot{}, privateCatalog: true}
+	mapper := &transactionKindMapper{
+		source: metadataTransaction{
+			transaction: &transaction{
+				schemaManager: manager,
+			},
+		},
+		snapshot:       &kindSnapshot{},
+		privateCatalog: true,
+	}
 	_, ok := mapper.kindID(kind)
 	require.False(t, ok)
 }
@@ -348,7 +389,9 @@ func TestKindMapperStableSnapshotDoesNotAdoptDestructiveReload(t *testing.T) {
 		isolation:     pgx.RepeatableRead,
 	}
 	mapper := &transactionKindMapper{
-		tx:       tx,
+		source: metadataTransaction{
+			transaction: tx,
+		},
 		snapshot: manager.kindCache.current.Load(),
 	}
 	tx.kindMapper = mapper

@@ -4,6 +4,16 @@ Files under `cases/` execute one Cypher query per case. Files under `templates/`
 share a fixture and query template across variants. Fixture-backed cases run in
 a write transaction that is always rolled back.
 
+Under the `manual_integration` tag, the `integration.RunCypherCases` and
+`integration.RunCypherTemplates` runners accept a testdata directory and
+`integration.Options`. `Options.DatabaseFactory` can construct an independent
+SQL-backed driver and initialize its schema for the same fixtures and result
+assertions. The default wrappers retain registered backend construction.
+
+The shared runners keep assertion names, template delimiters and comparison
+signature vocabulary in [`corpus_vocabulary.go`](../corpus_vocabulary.go).
+These private constants preserve the JSON values described here.
+
 Template files may declare top-level `node_kinds` and `edge_kinds` arrays for
 kinds used only by queries or post-state checks. These declarations register
 schema kinds without inserting fixture entities. Both integration runners and
@@ -22,6 +32,15 @@ the middle of three numerically ordered inputs with `SKIP 1 LIMIT 1`;
 postconditions check copied values, unchanged fixture records and exact creation
 counts.
 PostgreSQL executes the corpus in both optimizer modes.
+
+`topology_fallback_shapes.json` checks inbound shortest paths with unknown and
+mixed known/unknown relationship kinds, parameterized RETURN pagination, and
+parameterized WITH pagination before SET and CREATE. Mutation postconditions
+check the exact selected rows. The assertions are backend-equivalent;
+PostgreSQL additionally runs the templates in both compiler modes.
+Paging parameters use `{"$type":"integer","value":"1"}` to preserve their
+integer type through JSON. The tagged decimal string supports the full signed
+64-bit range and works in nested parameter maps/lists as well.
 
 `multi_relationship_expansion_shapes.json` checks Okta and AD relationship
 alternatives at bounds `1..2` and `1..3`, exact paths and multiplicity, incoming
@@ -453,6 +472,14 @@ Ordered assertions distinguish SQL failures from silent order changes. SET and
 CREATE variants check complete original node records, creation values/cardinality
 and empty relationship state, with and without RETURN. PostgreSQL runs the same
 variants in both compiler modes.
+
+`parameter_namespace_shapes.json` checks graph variables and WITH aliases that
+share caller parameter names, including names resembling generated SQL parameters.
+Its read, SET and CREATE variants check selected nodes, complete original records
+and copied values with the same assertions on both backends. A fixed-prefix
+expansion covers terminal-node/parameter collisions. Mutations with and without
+RETURN retain unchanged decoys and exact stored effects.
+PostgreSQL replays every variant in both compiler modes.
 
 `property_unwind_shapes.json` checks node/relationship property lists, WITH aliases,
 nested collection expansion, exact duplicate cardinality, arithmetic/text/Boolean

@@ -15,6 +15,11 @@ The `format` package contains the string rendering logic for the PgSQL syntax mo
 
 The `translate` package contains the openCypher translation implementation.
 
+Caller parameters and Cypher variables have independent namespaces. For example,
+`MATCH (n:User {name:$n}) RETURN n` binds `$n` without replacing the node variable
+`n`. Repeated parameters retain one generated SQL binding even when a later WITH
+alias uses the same name. Shared read and mutation fixtures cover these collisions.
+
 ## Optimization
 
 The `optimize` package analyzes Cypher query shape before PostgreSQL SQL emission. See

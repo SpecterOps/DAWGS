@@ -4,6 +4,64 @@ Connection pools, kind metadata, schema upgrades, and storage operations for the
 
 [Documentation index](README.md) · [Project overview](../README.md)
 
+## Supplied SQL sessions
+
+`pg.AcquireSQLSession(ctx, pool, config)` leases a `pg.SQLSession` with the pool's
+existing connection hooks. The caller chooses when to call `BeginSQL` and owns
+the lease until `Release`. `ExecSQL` and `QuerySQL` preserve SQL inspection, bound
+arguments, execution mode, and query result formats.
+
+`CommitSQL` reports the actual SQL outcome as `pg.CommitSucceeded`,
+`pg.CommitRejected`, or `pg.CommitUnknown` alongside any error. The session
+closes open streams before completing SQL and retains the first completion
+outcome. `FinishSQL` rolls back unfinished work while retaining the lease for
+session-affine cleanup. `pg.RetireSQLSession` marks uncertain physical
+connections for destruction on release. Use the session from one goroutine.
+
+### Managed pool execution ownership
+
+`pg.BindSQLPool(pool, manager)` binds a quiescent PostgreSQL pool to its own
+metadata manager and preserves the configured hooks and caches. After
+`ClaimExecution`, use `SQLPool.Acquire` for sessions and `RefreshMetadata` with
+an idle supplied session for a forced kind reload. Drain operations before
+closing the binding.
+
+The SQL session, metadata, and external SQL consumer smoke tests exercise this
+execution surface with temporary tables and session locks.
+[Scoped PostgreSQL tests](testing.md#scoped-postgresql-sql-tests)
+
+### Session metadata and compilation
+
+`SchemaManager.BindMetadata` associates a leased SQL session with the shared
+kind metadata cache. Bind the session before its first transactional statement
+to reuse committed snapshots. Provide a `MutationExecutor` for kind
+registration. The session uses its actual SQL outcome to publish committed
+registrations, discard rejected changes, or invalidate uncertain state.
+
+`SchemaManager.ParseQuery` returns an owned AST for inspection.
+`pg.PrepareQueryAST` copies typed syntax and derives a structural cache identity.
+`CompilePreparedQuery` and `CompileTextQuery` accept explicit kind mappers and
+return SQL with request-local bindings. External metadata views with unverified
+catalog state bypass shared SQL retention. Use the prepared AST for typed
+execution and its rendered `Source` for diagnostics.
+
+Supplied-session compilation uses SQL that can run in the caller's existing
+transaction. Native PostgreSQL execution establishes the snapshot and budget
+needed by automatic compact all-shortest search.
+[Compact all-shortest search](#compact-all-shortest-search)
+
+### Graph and batch execution
+
+`pg.NewNodeQuery` and `pg.NewRelationshipQuery` dispatch builder ASTs through
+the caller's callback. `pg.NewMutationBatch` shares buffering, bulk SQL, COPY,
+and generated ID handling over a caller-owned `BatchExecution`. The caller
+supplies graph and kind resolution, execution, and SQL completion.
+
+`pg.ExecuteMultipartQuery` executes mutation stages in the caller's SQL
+transaction. Closing its result drops temporary stage relations.
+`pg.PrepareTraversalBudget` resets accounting for open-range queries in the
+current SQL execution unit.
+
 ## Graph selection and schema assertion
 
 PostgreSQL `WithGraph` selects an existing graph without creating partitions or
@@ -281,6 +339,10 @@ statement does not stop the remaining work; every failure is returned together a
 stops the pass before the next statement and is included in the returned error. A cancelled rebuild may leave an
 INVALID `_ccnew` index behind, which the next pass drops in step 1. The pass applies no thresholds and has no time
 limit; callers are responsible for scheduling it, for example behind a cooldown.
+
+Use `graph.AsDriver[graph.Wiper](database)` to discover whole-database graph
+deletion. `WipeGraph` atomically truncates node and edge partitions and runs the
+optional retain callback. An error from the callback rolls back the deletion.
 
 ## Indexes and upgrades
 

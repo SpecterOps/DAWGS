@@ -6,6 +6,9 @@
 package main
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -88,6 +91,88 @@ func TestConfirmationComparableRejectsFingerprintChangeWithinArm(t *testing.T) {
 	require.Contains(t, reasons, "SQL fingerprint changes within arm")
 }
 
+// TestConfirmationComparableIgnoresPlanningSection pins optional EXPLAIN
+// planning-buffer metadata without hiding a change in execution operators.
+func TestConfirmationComparableIgnoresPlanningSection(t *testing.T) {
+	left := []CaseResult{
+		confirmationRecord("path", "incumbent", "binary", time.Millisecond),
+		confirmationRecord("path", "incumbent", "binary", time.Millisecond),
+	}
+	right := []CaseResult{confirmationRecord("path", "candidate", "binary", time.Millisecond)}
+	left[0].PostgresPlan = []string{"Index Only Scan using edge_start_id_idx on edge"}
+	left[1].PostgresPlan = []string{
+		"Index Only Scan using edge_start_id_idx on edge",
+		"Planning:",
+		"  Buffers: shared hit=2",
+		"Planning Time: 0.408 ms",
+	}
+	right[0].PostgresPlan = left[0].PostgresPlan
+	key := performanceKey{
+		dataset: left[0].Dataset,
+		name:    "path",
+		backend: ModePostgresSQL,
+	}
+
+	isComparable, reasons := confirmationComparable(left, right, key)
+	require.True(t, isComparable, reasons)
+	require.Empty(t, reasons)
+
+	left[1].PostgresPlan[0] = "Seq Scan on edge"
+	isComparable, reasons = confirmationComparable(left, right, key)
+	require.False(t, isComparable)
+	require.Contains(t, reasons, "intended plan shape changes within arm")
+}
+
+// TestConfirmationComparableHeapFetchTemplates checks that changing heap fetch counts
+// preserves a fingerprint while changes to operators and predicates do not.
+func TestConfirmationComparableHeapFetchTemplates(t *testing.T) {
+	for _, mode := range []string{"heap_fetches", "missing_counter", "operator", "index_condition", "filter"} {
+		t.Run(mode, func(t *testing.T) {
+			left := []CaseResult{
+				confirmationRecord("path", "incumbent", "binary", time.Millisecond),
+				confirmationRecord("path", "incumbent", "binary", time.Millisecond),
+			}
+			right := []CaseResult{confirmationRecord("path", "candidate", "binary", time.Millisecond)}
+			left[0].PostgresPlan = []string{
+				"Nested Loop",
+				"  -> Index Only Scan using edge_out_idx on edge",
+				"       Index Cond: (start_id = s.id)",
+				"       Heap Fetches: 0",
+				"  -> Index Only Scan using edge_in_idx on edge",
+				"       Filter: (id <> ALL (s.path))",
+				"       Heap Fetches: 0",
+			}
+			left[1].PostgresPlan = append([]string(nil), left[0].PostgresPlan...)
+			left[1].PostgresPlan[3] = "       Heap Fetches: 5"
+			left[1].PostgresPlan[6] = "       Heap Fetches: 70"
+			switch mode {
+			case "missing_counter":
+				left[1].PostgresPlan[3], left[1].PostgresPlan[6] = "", ""
+			case "operator":
+				left[1].PostgresPlan[1] = "  -> Seq Scan on edge"
+			case "index_condition":
+				left[1].PostgresPlan[2] = "       Index Cond: (end_id = s.id)"
+			case "filter":
+				left[1].PostgresPlan[5] = "       Filter: (id = ANY (s.path))"
+			}
+			right[0].PostgresPlan = left[0].PostgresPlan
+			key := performanceKey{
+				dataset: left[0].Dataset,
+				name:    "path",
+				backend: ModePostgresSQL,
+			}
+			isComparable, reasons := confirmationComparable(left, right, key)
+			if mode == "heap_fetches" || mode == "missing_counter" {
+				require.True(t, isComparable, reasons)
+				require.Empty(t, reasons)
+			} else {
+				require.False(t, isComparable)
+				require.Contains(t, reasons, "intended plan shape changes within arm")
+			}
+		})
+	}
+}
+
 // TestPostgresPlanShapeIgnoresReloadedEntityIDs verifies that literal database IDs and timing noise do not alter the normalized PostgreSQL plan fingerprint.
 func TestPostgresPlanShapeIgnoresReloadedEntityIDs(t *testing.T) {
 	left := []string{"Index Cond: (id = '4624444'::bigint)", "Planning Time: 0.408 ms", "Execution Time: 0.224 ms"}
@@ -136,6 +221,133 @@ func TestSameExecutableRequiresSameEffectiveTreatment(t *testing.T) {
 
 	right[0].Environment.Invocation = append([]string(nil), left[0].Environment.Invocation...)
 	require.True(t, sameExecutable(left, right))
+}
+
+// TestBuildConfirmationReportSeparatesRuntimePoolTreatments ensures shared SQL
+// and binary fingerprints cannot exempt cache comparisons from causal evidence.
+func TestBuildConfirmationReportSeparatesRuntimePoolTreatments(t *testing.T) {
+	for _, test := range []struct {
+		// name identifies the runtime-configuration flag pair under test.
+		name string
+
+		// left is the invocation flag applied to the incumbent arm; empty means none.
+		left string
+
+		// right is the invocation flag applied to the candidate arm; empty means none.
+		right string
+	}{
+		{
+			name:  "cache versus runtime",
+			left:  "-postgres-runtime-pool",
+			right: "-postgres-topology-cache",
+		},
+		{
+			name:  "cache versus raw",
+			right: "-postgres-topology-cache",
+		},
+		{
+			name:  "runtime versus raw",
+			right: "-postgres-runtime-pool",
+		},
+		{
+			name:  "cache equals syntax",
+			right: "--postgres-topology-cache=true",
+		},
+		{
+			name:  "runtime equals syntax",
+			right: "--postgres-runtime-pool=true",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			left := []CaseResult{confirmationRecord("path", "incumbent", "shared-binary", time.Millisecond)}
+			right := []CaseResult{confirmationRecord("path", "candidate", "shared-binary", time.Millisecond)}
+			left[0].Environment.Invocation = []string{test.left}
+			right[0].Environment.Invocation = []string{test.right}
+			stampPairedEvidence(left, right, 20)
+			options := ConfirmationOptions{
+				Seed:           1,
+				Confidence:     defaultConfidenceLevel,
+				BootstrapCount: 10,
+				CaseNames:      []string{"path"},
+			}
+
+			_, err := buildConfirmationReport(left, right, nil, options)
+			require.ErrorContains(t, err, "host A/A resolution report is required")
+			report, err := buildConfirmationReport(left, right, testAAReportForRecords(t, left), options)
+			require.NoError(t, err)
+			require.Equal(t, "causal_confirmation", report.Kind)
+			require.True(t, report.Cases[0].TimingGated)
+			require.Equal(t, "cleared_non_inferior", report.Cases[0].Disposition)
+
+			// Identical runtime configuration remains a genuine A/A control.
+			right[0].Environment.Invocation = append([]string(nil), left[0].Environment.Invocation...)
+			report, err = buildConfirmationReport(left, right, nil, options)
+			require.NoError(t, err)
+			require.Equal(t, "block_reload_aa", report.Kind)
+		})
+	}
+}
+
+// TestCreateConfirmationReportReadsLegacyCapture verifies old cache records
+// retain their treatment and byte provenance in a new confirmation report.
+func TestCreateConfirmationReportReadsLegacyCapture(t *testing.T) {
+	const caseName = "path"
+	var (
+		directory  = t.TempDir()
+		leftPath   = filepath.Join(directory, "runtime-pool.jsonl")
+		rightPath  = filepath.Join(directory, "legacy-cache.jsonl")
+		aaPath     = filepath.Join(directory, "aa.json")
+		reportPath = filepath.Join(directory, "report", "confirmation.json")
+		left       = []CaseResult{confirmationRecord(caseName, "incumbent", "shared-binary", time.Millisecond)}
+		right      = []CaseResult{confirmationRecord(caseName, "legacy", "shared-binary", time.Millisecond)}
+		options    = ConfirmationOptions{
+			Seed:           1,
+			Confidence:     defaultConfidenceLevel,
+			BootstrapCount: 10,
+			CaseNames:      []string{caseName},
+		}
+	)
+	left[0].Environment.Invocation = []string{"-" + flagPostgresRuntimePool}
+	right[0].Environment.Invocation = []string{"-" + legacyTopologyCacheFlag}
+	stampPairedEvidence(left, right, 20)
+	require.NoError(t, writeJSONLFile(leftPath, left))
+	// legacyCapture combines a current benchmark record with the historical cache evidence.
+	type legacyCapture struct {
+		// CaseResult carries the benchmark fields shared with current captures.
+		CaseResult
+
+		// TopologyCache holds the historical evidence that the report reads as opaque data.
+		TopologyCache json.RawMessage `json:"topology_cache"`
+	}
+
+	legacy, err := json.Marshal(legacyCapture{
+		CaseResult:    right[0],
+		TopologyCache: json.RawMessage(`{"expected_serving":true,"served_delta":73}`),
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(rightPath, append(legacy, '\n'), 0o600))
+
+	err = createConfirmationReport(leftPath, rightPath, "", reportPath, options)
+	require.ErrorContains(t, err, "host A/A resolution report is required")
+	require.NoFileExists(t, reportPath)
+
+	require.NoError(t, writeAAResolutionReport(aaPath, *testAAReportForRecords(t, left)))
+	require.NoError(t, createConfirmationReport(leftPath, rightPath, aaPath, reportPath, options))
+
+	content, err := os.ReadFile(reportPath)
+	require.NoError(t, err)
+	var report ConfirmationReport
+	require.NoError(t, json.Unmarshal(content, &report))
+	require.Equal(t, "causal_confirmation", report.Kind)
+	require.Len(t, report.Cases, 1)
+	require.Equal(t, "cleared_non_inferior", report.Cases[0].Disposition)
+	for path, digest := range map[string]string{
+		leftPath: report.LeftSHA256, rightPath: report.RightSHA256, aaPath: report.AAReportSHA256,
+	} {
+		expected, err := fileSHA256(path)
+		require.NoError(t, err)
+		require.Equal(t, expected, digest, path)
+	}
 }
 
 // TestBuildConfirmationReportKeepsStressTimingDiagnostic verifies stress comparisons remain descriptive and need no promotion calibration.
