@@ -307,18 +307,21 @@ func (s *stagedQueryResult) Error() error {
 	return s.Result.Error()
 }
 
-// Close drains the final stream before dropping its staged temporary relations.
+// Close drains the final stream and removes staged relations still owned by the SQL unit.
 func (s *stagedQueryResult) Close() {
 	if s.done {
 		return
 	}
 	s.done = true
 	s.Result.Close()
-	if err := s.Result.Error(); err != nil && s.err == nil {
-		s.recordFailure(err)
+	s.recordFailure(s.Result.Error())
+	if s.err != nil || len(s.tables) == 0 {
+		return
 	}
-	if s.err == nil && len(s.tables) > 0 {
-		_, err := s.executor.ExecSQL(s.ctx, fmt.Sprintf(dropMultipartTablesQuery, strings.Join(s.tables, ", ")))
-		s.recordFailure(err)
+	if session, ok := s.executor.(*pooledSQLSession); ok && session.committed && session.outcome == CommitSucceeded {
+		// PostgreSQL has already removed the ON COMMIT DROP relations.
+		return
 	}
+	_, err := s.executor.ExecSQL(s.ctx, fmt.Sprintf(dropMultipartTablesQuery, strings.Join(s.tables, ", ")))
+	s.recordFailure(err)
 }

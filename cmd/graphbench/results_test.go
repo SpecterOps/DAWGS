@@ -61,6 +61,14 @@ func TestAppendJSONLFileValidatesRunIdentityAndDuplicateRounds(t *testing.T) {
 	records, err = readJSONLFile(path)
 	require.NoError(t, err)
 	require.Len(t, records, 2, "a rejected append leaves the artifact intact")
+
+	withSelector := record(1, "candidate", "run-2", "binary")
+	withSelector.Environment.Invocation = []string{"-postgres-force-shortest-executor", "SP-S3-U-D"}
+	appended := record(2, "candidate", "run-2", "binary")
+	appended.Environment.Invocation = []string{"-postgres-force-shortest-executor", "ASP-I1-U-DAG+MAT-M0"}
+	require.ErrorContains(t, validateJSONLAppend([]CaseResult{withSelector}, []CaseResult{appended}), "treatment options mismatch")
+	appended.Environment.Invocation = []string{"--postgres-force-shortest-executor=SP-S3-U-D"}
+	require.NoError(t, validateJSONLAppend([]CaseResult{withSelector}, []CaseResult{appended}))
 }
 
 // TestComputeDurationStatsRejectsEmptyDurations verifies that aggregate statistics cannot be fabricated without at least one timing observation.

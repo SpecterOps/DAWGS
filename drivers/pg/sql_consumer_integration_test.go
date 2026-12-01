@@ -223,6 +223,38 @@ func newSQLConsumerFixture(t *testing.T, trace *metadataIntegrationTrace) sqlSes
 	return fixture
 }
 
+func TestSQLConsumerPostgresMultipartResultCloseAfterCommit(t *testing.T) {
+	fixture := newSQLSessionIntegrationFixture(t)
+	ctx, session := fixture.context, fixture.session
+	_, err := session.ExecSQL(ctx, sqlConsumerSchema, pgx.QueryExecModeSimpleProtocol)
+	require.NoError(t, err)
+
+	manager := pg.NewSchemaManager(fixture.pool, 0)
+	t.Cleanup(manager.Close)
+	require.NoError(t, session.BeginSQL(ctx))
+	metadata, err := manager.BindMetadata(ctx, session, nil)
+	require.NoError(t, err)
+	target, err := metadata.SelectGraph(graph.Graph{Name: sqlConsumerGraphName})
+	require.NoError(t, err)
+	syntax, err := manager.ParseQuery("CREATE (n {marked: $marked}) WITH n RETURN id(n)")
+	require.NoError(t, err)
+	require.True(t, pg.QueryNeedsStages(syntax))
+
+	result := pg.ExecuteMultipartQuery(ctx, session, syntax, map[string]any{"marked": int64(77)}, target.ID, metadata, pg.MultipartOptions{})
+	require.NoError(t, result.Error())
+	require.True(t, result.Next(), "%v", result.Error())
+
+	outcome, err := session.CommitSQL(ctx)
+	require.NoError(t, err)
+	require.Equal(t, pg.CommitSucceeded, outcome)
+	result.Close()
+	require.NoError(t, result.Error())
+	require.False(t, result.Next())
+
+	session.Release()
+	assertSQLConsumerPostState(t, fixture, []int64{0, 0, 77})
+}
+
 // assertSQLConsumerPostState verifies exact stored values after the actual unit finishes.
 func assertSQLConsumerPostState(t *testing.T, fixture sqlSessionIntegrationFixture, expected []int64) {
 	t.Helper()

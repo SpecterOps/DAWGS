@@ -64,8 +64,11 @@ and generated ID handling over a caller-owned `BatchExecution`. The caller
 supplies graph and kind resolution, execution, and SQL completion.
 
 `pg.ExecuteMultipartQuery` executes mutation stages in the caller's SQL
-transaction. Closing its result drops temporary stage relations. A community
-SQL session retains stage, scan, and cleanup errors for its commit decision.
+transaction. Closing its result before commit drops temporary stage relations.
+When a community SQL session commits with the result still open, PostgreSQL
+drops the relations and a later result close skips the drop. Community SQL
+sessions retain stage, scan, and cleanup errors for their commit decision.
+Custom executors must close the result and propagate its errors before commit.
 `pg.PrepareTraversalBudget` resets accounting for open-range queries in the
 current SQL execution unit.
 

@@ -10,11 +10,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -619,23 +621,41 @@ func consistentTreatmentOptions(records []CaseResult) bool {
 	return true
 }
 
-// treatmentOptions extracts invocation flags that change the executable's treatment.
+// treatmentOptions canonicalizes the effective treatment selectors in a recorded invocation.
 func treatmentOptions(environment *RunEnvironment) []string {
 	if environment == nil {
 		return nil
 	}
-	var options []string
-	for _, argument := range environment.Invocation {
-		if strings.Contains(argument, legacyTopologyCacheFlag) ||
-			strings.Contains(argument, flagPostgresRuntimePool) ||
-			strings.Contains(argument, "postgres-force-shortest-executor") ||
-			strings.Contains(argument, "postgres-force-expansion-strategy") ||
-			strings.Contains(argument, "postgres-expansion-orientation") ||
-			strings.Contains(argument, "reference-arm") {
-			options = append(options, "option="+argument)
+
+	options := map[string]string{}
+	for index := 0; index < len(environment.Invocation); index++ {
+		argument := environment.Invocation[index]
+		if argument == "--" {
+			break
+		}
+		option, isFlag := strings.CutPrefix(argument, "-")
+		if !isFlag {
+			continue
+		}
+		name, value, hasValue := strings.Cut(strings.TrimPrefix(option, "-"), "=")
+		switch name {
+		case legacyTopologyCacheFlag, flagPostgresRuntimePool,
+			"postgres-expansion-orientation-shadow", "postgres-expansion-orientation-tournament":
+			if enabled, err := strconv.ParseBool(value); err == nil && !enabled {
+				delete(options, name)
+				continue
+			}
+			options[name] = "option=-" + name
+		case "postgres-force-shortest-executor", "postgres-force-expansion-search", "postgres-force-expansion-strategy",
+			"postgres-expansion-orientation-policy", "postgres-reference-arms":
+			if !hasValue && index+1 < len(environment.Invocation) {
+				index++
+				value = environment.Invocation[index]
+			}
+			options[name] = "option=-" + name + "=" + value
 		}
 	}
-	return options
+	return slices.Sorted(maps.Values(options))
 }
 
 // writeConfirmationReport emits indented JSON to stdout or atomically replaces the requested output file.

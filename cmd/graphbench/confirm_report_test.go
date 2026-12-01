@@ -223,6 +223,51 @@ func TestSameExecutableRequiresSameEffectiveTreatment(t *testing.T) {
 	require.True(t, sameExecutable(left, right))
 }
 
+func TestConfirmationComparesSelectorValues(t *testing.T) {
+	for _, test := range []struct {
+		flag  string
+		left  string
+		right string
+	}{
+		{"postgres-force-shortest-executor", "SP-S3-U-D", "ASP-I1-U-DAG+MAT-M0"},
+		{"postgres-force-expansion-search", "EXPANSION-SUFFIX-SEEDED-REVERSE", "EXPANSION-ENDPOINT-SEEDED-REVERSE"},
+		{"postgres-force-expansion-strategy", "EXPANSION-SUFFIX-SEEDED-REVERSE", "EXPANSION-ENDPOINT-SEEDED-REVERSE"},
+		{"postgres-expansion-orientation-policy", "orientation-probe-v1", "orientation-probe-v2"},
+		{"postgres-reference-arms", "round_trip", "suffix_seeded_reverse_ordered_ids"},
+	} {
+		t.Run(test.flag, func(t *testing.T) {
+			left := []CaseResult{confirmationRecord("path", "incumbent", "shared-binary", time.Millisecond)}
+			right := []CaseResult{confirmationRecord("path", "candidate", "shared-binary", time.Millisecond)}
+			left[0].Environment.Invocation = []string{"graphbench", "-" + test.flag, test.left}
+			right[0].Environment.Invocation = []string{"graphbench", "-" + test.flag, test.right}
+			stampPairedEvidence(left, right, 20)
+			options := ConfirmationOptions{
+				Confidence:     defaultConfidenceLevel,
+				BootstrapCount: 10,
+				CaseNames:      []string{"path"},
+			}
+
+			_, err := buildConfirmationReport(left, right, nil, options)
+			require.ErrorContains(t, err, "host A/A resolution report is required")
+
+			right[0].Environment.Invocation = []string{"graphbench", "--" + test.flag + "=" + test.left}
+			report, err := buildConfirmationReport(left, right, nil, options)
+			require.NoError(t, err)
+			require.Equal(t, "block_reload_aa", report.Kind)
+		})
+	}
+}
+
+func TestTreatmentOptionsBooleanFlags(t *testing.T) {
+	environment := &RunEnvironment{
+		Invocation: []string{"graphbench", "-" + flagPostgresRuntimePool, "-postgres-expansion-orientation-policy", "orientation-probe-v2"},
+	}
+	require.Equal(t, []string{"option=-postgres-expansion-orientation-policy=orientation-probe-v2", "option=-" + flagPostgresRuntimePool}, treatmentOptions(environment))
+
+	environment.Invocation = append(environment.Invocation, "--"+flagPostgresRuntimePool+"=false")
+	require.Equal(t, []string{"option=-postgres-expansion-orientation-policy=orientation-probe-v2"}, treatmentOptions(environment))
+}
+
 // TestConfirmationRejectsMixedTreatmentRounds checks every round's invocation
 // even when the binary and emitted SQL match the all-raw treatment.
 func TestConfirmationRejectsMixedTreatmentRounds(t *testing.T) {
