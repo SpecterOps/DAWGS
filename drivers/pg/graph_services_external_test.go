@@ -241,6 +241,9 @@ type graphServiceRows struct {
 	// valuesErr models pgx decoding failure without a corresponding Err value.
 	valuesErr error
 
+	// closeErr becomes visible through Err after the stream closes.
+	closeErr error
+
 	// next counts calls so a single row is available before exhaustion.
 	next int
 
@@ -260,8 +263,13 @@ func (s *graphServiceRows) FieldDescriptions() []pgconn.FieldDescription { retur
 // Values returns the caller-owned row or a simulated pgx decode failure.
 func (s *graphServiceRows) Values() ([]any, error) { return s.values, s.valuesErr }
 
-// Err deliberately leaves Values failures to the graph decoder.
-func (s *graphServiceRows) Err() error { return nil }
+// Err exposes stream completion failures after Close.
+func (s *graphServiceRows) Err() error {
+	if s.closed > 0 {
+		return s.closeErr
+	}
+	return nil
+}
 
 // Close records releases without closing a connection or transaction.
 func (s *graphServiceRows) Close() { s.closed++ }
@@ -375,5 +383,47 @@ func TestInsertHelpersReturnZeroOnDecodeFailure(t *testing.T) {
 
 			require.Equal(t, 1, rows.closed, "decode failure must still close the borrowed result")
 		})
+	}
+}
+
+// TestInsertHelpersRequireSuccessfulCompletion checks that valid values still
+// require a clean stream close before the entity is returned.
+func TestInsertHelpersRequireSuccessfulCompletion(t *testing.T) {
+	cause := errors.New("insert stream failed during close")
+	for _, closeErr := range []error{nil, cause} {
+		ctx := t.Context()
+		mapper := pgutil.NewInMemoryKindMapper()
+		kind := graph.StringKind("Inserted")
+		kindID := mapper.Put(kind)
+		nodeRows := &graphServiceRows{
+			fields:   []pgconn.FieldDescription{{Name: "node"}},
+			values:   []any{map[string]any{"id": int64(9), "kind_ids": []int16{kindID}, "properties": map[string]any{}}},
+			closeErr: closeErr,
+		}
+		node, err := pg.InsertNode(ctx, metadataTestGraphID, mapper, func(string, map[string]any) graph.Result {
+			return pg.NewResult(ctx, nodeRows, mapper)
+		}, nil, kind)
+		require.ErrorIs(t, err, closeErr)
+		require.Equal(t, 1, nodeRows.closed)
+
+		edgeRows := &graphServiceRows{
+			fields: []pgconn.FieldDescription{{Name: "edge"}},
+			values: []any{map[string]any{
+				"id": int64(10), "start_id": int64(1), "end_id": int64(2), "kind_id": kindID, "properties": map[string]any{},
+			}},
+			closeErr: closeErr,
+		}
+		edge, err := pg.InsertRelationship(ctx, metadataTestGraphID, mapper, func(string, map[string]any) graph.Result {
+			return pg.NewResult(ctx, edgeRows, mapper)
+		}, 1, 2, kind, nil)
+		require.ErrorIs(t, err, closeErr)
+		require.Equal(t, 1, edgeRows.closed)
+		if closeErr == nil {
+			require.Equal(t, graph.ID(9), node.ID)
+			require.Equal(t, graph.ID(10), edge.ID)
+		} else {
+			require.Nil(t, node)
+			require.Nil(t, edge)
+		}
 	}
 }

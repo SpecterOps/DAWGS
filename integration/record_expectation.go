@@ -48,5 +48,6 @@ func (s *edgeExpectation) UnmarshalJSON(raw []byte) error {
 func decodeRecordExpectation(raw []byte, target any) error {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
+	decoder.UseNumber()
 	return decoder.Decode(target)
 }

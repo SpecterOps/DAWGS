@@ -250,11 +250,16 @@ func TestMultipartExecutesDistinctStageBindingsAndPreservesProtocol(t *testing.T
 					}
 					require.Less(t, stage, len(matchers))
 					require.NotEmpty(t, arguments)
-					require.Equal(t, protocol.executed, arguments[0])
 					if stage == len(matchers)-1 {
+						finalMode := protocol.executed
+						if finalMode == pgx.QueryExecModeExec {
+							finalMode = pgx.QueryExecModeDescribeExec
+						}
+						require.Equal(t, finalMode, arguments[0])
 						require.Len(t, arguments, 3)
 						require.Equal(t, owner.queryResultsFormat, arguments[1])
 					} else {
+						require.Equal(t, protocol.executed, arguments[0])
 						require.Len(t, arguments, 2)
 					}
 					require.True(t, matchers[stage].Match(arguments[len(arguments)-1]))
@@ -287,6 +292,51 @@ func TestMultipartExecutesDistinctStageBindingsAndPreservesProtocol(t *testing.T
 			require.NotContains(t, matchers[1].observed, "test_map_ownership")
 			require.NotContains(t, matchers[2].observed, "test_map_ownership")
 			require.Equal(t, map[string]any{"value": "current-caller-value"}, parameters)
+		})
+	}
+}
+
+// TestSuppliedMultipartScanFailureRejectsCommit exercises both public scan entry points.
+func TestSuppliedMultipartScanFailureRejectsCommit(t *testing.T) {
+	for _, useResultScan := range []bool{false, true} {
+		t.Run(fmt.Sprintf("result_scan=%t", useResultScan), func(t *testing.T) {
+			mock, err := pgxmock.NewConn(pgxmock.QueryMatcherOption(multipartSQLMatcher))
+			require.NoError(t, err)
+			session := newSQLSession(&sqlSessionTestConnection{PgxConnIface: mock}, Config{})
+			t.Cleanup(func() {
+				session.Release()
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+			mock.ExpectBegin()
+			require.NoError(t, session.BeginSQL(t.Context()))
+			syntax, err := frontend.ParseCypher(frontend.NewContext(), multipartBindingQuery)
+			require.NoError(t, err)
+
+			for range 2 {
+				mock.ExpectExec("materialize").WithArgs(multipartAnyBindings{}).WillReturnResult(pgxmock.NewResult("SELECT", 1))
+			}
+			mock.ExpectQuery("final").WithArgs(multipartAnyBindings{}).
+				WillReturnRows(pgxmock.NewRows([]string{"first", "second", "phase", "value"}).AddRow("a", "b", "phase", "value")).RowsWillBeClosed()
+			result := ExecuteMultipartQuery(t.Context(), session, syntax, map[string]any{"value": "value"}, 0, nil, MultipartOptions{})
+			require.True(t, result.Next(), "%v", result.Error())
+
+			var (
+				unsupported          struct{}
+				second, phase, value string
+				scanErr              error
+			)
+			if useResultScan {
+				scanErr = result.Scan(&unsupported, &second, &phase, &value)
+			} else {
+				scanErr = graph.ScanNextResult(result, &unsupported, &second, &phase, &value)
+			}
+			require.Error(t, scanErr)
+
+			outcome, commitErr := session.CommitSQL(t.Context())
+			require.Equal(t, CommitRejected, outcome)
+			require.ErrorIs(t, commitErr, scanErr)
+			require.ErrorIs(t, result.Error(), scanErr)
+			mock.ExpectRollback()
 		})
 	}
 }

@@ -9,14 +9,20 @@ Connection pools, kind metadata, schema upgrades, and storage operations for the
 `pg.AcquireSQLSession(ctx, pool, config)` leases a `pg.SQLSession` with the pool's
 existing connection hooks. The caller chooses when to call `BeginSQL` and owns
 the lease until `Release`. `ExecSQL` and `QuerySQL` preserve SQL inspection, bound
-arguments, execution mode, and query result formats.
+arguments, execution mode, and query result formats. A zero execution mode uses
+the pool default. Binary result formats require a describing or caching mode.
+Session acquisition validates these defaults before the caller begins SQL work.
+`pg.OptionSetQueryExecMode` clears the graph transaction's binary format default
+when selecting simple protocol or `QueryExecModeExec`.
 
 `CommitSQL` reports the actual SQL outcome as `pg.CommitSucceeded`,
 `pg.CommitRejected`, or `pg.CommitUnknown` alongside any error. The session
 closes open streams before completing SQL and retains the first completion
 outcome. `FinishSQL` rolls back unfinished work while retaining the lease for
-session-affine cleanup. `pg.RetireSQLSession` marks uncertain physical
-connections for destruction on release. Use the session from one goroutine.
+session-affine cleanup. `pg.RetireSQLSession` prevents an active transaction
+from committing and marks its physical connection for destruction on release.
+Previously recorded commit outcomes stay available. Use the session from one
+goroutine.
 
 ### Managed pool execution ownership
 
@@ -58,7 +64,8 @@ and generated ID handling over a caller-owned `BatchExecution`. The caller
 supplies graph and kind resolution, execution, and SQL completion.
 
 `pg.ExecuteMultipartQuery` executes mutation stages in the caller's SQL
-transaction. Closing its result drops temporary stage relations.
+transaction. Closing its result drops temporary stage relations. A community
+SQL session retains stage, scan, and cleanup errors for its commit decision.
 `pg.PrepareTraversalBudget` resets accounting for open-range queries in the
 current SQL execution unit.
 

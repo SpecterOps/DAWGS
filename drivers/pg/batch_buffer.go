@@ -108,9 +108,6 @@ type MutationBatch struct {
 	// target retains a lazy explicit graph selection, including an empty graph name.
 	target *graph.Graph
 
-	// flushOnSwitch preserves the native legacy selection policy while external units flush first.
-	flushOnSwitch bool
-
 	// durableEndpoints flushes pending node creates before independently committed edges.
 	durableEndpoints bool
 
@@ -152,7 +149,6 @@ func NewMutationBatch(ctx context.Context, config graph.BatchConfig, run BatchRu
 		ctx:              ctx,
 		run:              run,
 		batchWriteSize:   config.BatchSize,
-		flushOnSwitch:    true,
 		durableEndpoints: true,
 		kindIDEncoder: Int2ArrayEncoder{
 			buffer: &bytes.Buffer{},
@@ -1049,7 +1045,7 @@ func (s *batchWriter) flushRelationshipCreateBuffer() error {
 // tryFlush writes any mutation buffer whose length exceeds batchWriteSize.
 func (s *MutationBatch) tryFlush(batchWriteSize int) (flushErr error) {
 	defer func() {
-		if flushErr != nil {
+		if flushErr != nil && s.pendingError == nil {
 			s.pendingError = flushErr
 		}
 	}()
@@ -1225,7 +1221,7 @@ func (s *MutationBatch) mutate(work func(*batchWriter) error) error {
 			execution:     execution,
 		})
 	})
-	if err != nil {
+	if err != nil && s.pendingError == nil {
 		s.pendingError = err
 	}
 
@@ -1237,10 +1233,8 @@ func (s *MutationBatch) WithGraph(target graph.Graph) graph.Batch {
 	if s.usable() != nil {
 		return s
 	}
-	if s.flushOnSwitch {
-		if err := s.Commit(); err != nil {
-			return s
-		}
+	if err := s.Commit(); err != nil {
+		return s
 	}
 
 	ownedTarget := target

@@ -180,9 +180,16 @@ func TestRetireSQLSession(t *testing.T) {
 		require.ErrorIs(t, err, ErrSQLSessionUncertain)
 		require.Zero(t, fixture.connection.releases)
 
+		outcome, err := fixture.session.CommitSQL(t.Context())
+		require.Equal(t, CommitRejected, outcome)
+		require.ErrorIs(t, err, ErrSQLSessionUncertain)
+
 		fixture.session.FinishSQL()
 		fixture.session.Release()
 
+		repeated, repeatedErr := fixture.session.CommitSQL(t.Context())
+		require.Equal(t, outcome, repeated)
+		require.Same(t, err, repeatedErr)
 		require.Equal(t, 1, fixture.connection.discards)
 		require.Equal(t, 1, fixture.connection.releases)
 		require.True(t, fixture.connection.cleanupBounded)
@@ -260,7 +267,7 @@ func TestSQLSessionOwnsFormatsAndArguments(t *testing.T) {
 		ctx     = context.Background()
 		formats = pgx.QueryResultFormats{pgx.BinaryFormatCode}
 		fixture = newSQLSessionFixture(t, Config{
-			QueryExecMode:      pgx.QueryExecModeExec,
+			QueryExecMode:      pgx.QueryExecModeDescribeExec,
 			QueryResultFormats: formats,
 		})
 		arguments = make([]any, 1, 4)
@@ -272,7 +279,7 @@ func TestSQLSessionOwnsFormatsAndArguments(t *testing.T) {
 		WillReturnRows(pgxmock.NewRows([]string{"value"}).AddRow(7)).RowsWillBeClosed()
 	rows, err := fixture.session.QuerySQL(ctx, sqlSessionTestSelectQuery, arguments...)
 	require.NoError(t, err)
-	require.Equal(t, pgx.QueryExecModeExec, fixture.connection.arguments[0])
+	require.Equal(t, pgx.QueryExecModeDescribeExec, fixture.connection.arguments[0])
 	require.Equal(t, pgx.QueryResultFormats{pgx.BinaryFormatCode}, fixture.connection.arguments[1])
 	require.Equal(t, []any{7}, arguments)
 
@@ -294,6 +301,52 @@ func TestSQLSessionOwnsFormatsAndArguments(t *testing.T) {
 	_, err = fixture.session.QuerySQL(ctx, sqlSessionTestSelectQuery, arguments...)
 	require.NoError(t, err)
 	require.Equal(t, pgx.QueryResultFormats{pgx.BinaryFormatCode}, fixture.connection.arguments[1])
+}
+
+// TestSQLSessionRejectsUnsupportedQueryOptions verifies invalid options reach no SQL and reject commit.
+func TestSQLSessionRejectsUnsupportedQueryOptions(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		config  Config
+		options []any
+		error   string
+	}{
+		{
+			name:   "unknown mode",
+			config: Config{QueryExecMode: pgx.QueryExecMode(100)},
+			error:  "unsupported query execution mode",
+		},
+		{
+			name:   "unknown format",
+			config: Config{QueryResultFormats: pgx.QueryResultFormats{100}},
+			error:  "unsupported query result format",
+		},
+		{
+			name:   "binary exec",
+			config: Config{QueryExecMode: pgx.QueryExecModeExec, QueryResultFormats: pgx.QueryResultFormats{pgx.BinaryFormatCode}},
+			error:  "does not support binary result formats",
+		},
+		{
+			name:    "binary simple protocol override",
+			config:  Config{QueryExecMode: pgx.QueryExecModeDescribeExec, QueryResultFormats: pgx.QueryResultFormats{pgx.BinaryFormatCode}},
+			options: []any{pgx.QueryExecModeSimpleProtocol},
+			error:   "does not support binary result formats",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newSQLSessionFixture(t, test.config)
+			fixture.connection.ExpectBegin()
+			require.NoError(t, fixture.session.BeginSQL(t.Context()))
+
+			rows, err := fixture.session.QuerySQL(t.Context(), sqlSessionTestSelectQuery, append(test.options, 7)...)
+			require.Nil(t, rows)
+			require.ErrorContains(t, err, test.error)
+			outcome, commitErr := fixture.session.CommitSQL(t.Context())
+			require.Equal(t, CommitRejected, outcome)
+			require.ErrorIs(t, commitErr, err)
+			fixture.connection.ExpectRollback()
+		})
+	}
 }
 
 // TestSQLSessionClosesOutstandingRowsBeforeCommit prevents busy connections and pins from escaping completion.

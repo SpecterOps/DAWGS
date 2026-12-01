@@ -3,9 +3,7 @@ package pg
 import (
 	"context"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/drivers/pg/model"
 	"github.com/specterops/dawgs/graph"
 )
@@ -30,69 +28,101 @@ func newBatch(ctx context.Context, conn *pgxpool.Conn, schemaManager *SchemaMana
 		instance.MutationBatch = NewMutationBatch(ctx, graph.BatchConfig{
 			BatchSize: cfg.BatchWriteSize,
 		}, instance.runBufferMutation)
-		instance.flushOnSwitch = false
 		instance.durableEndpoints = false
 
 		return instance, nil
 	}
 }
 
-// runBufferMutation retains the native policy and applies graph selection before SQL.
-func (s *batch) runBufferMutation(_ context.Context, target *graph.Graph, work func(BatchExecution) error) error {
-	if target != nil {
-		s.innerTransaction.WithGraph(*target)
-	}
-
-	execution := s.bufferExecution(s.innerTransaction.driver(), s.innerTransaction.conn.Conn().CopyFrom)
-	execution.atomic = s.runPrivateBufferSQL
-
-	return work(execution)
-}
-
-// resolveBufferGraph preserves metadata servicing before bulk graph resolution.
-func (s *batch) resolveBufferGraph() (model.Graph, error) {
-	if err := s.innerTransaction.serviceKinds(); err != nil {
-		return model.Graph{}, err
-	}
-
-	return s.innerTransaction.getTargetGraph()
-}
-
-// bufferExecution borrows the native SQL owner without moving completion into buffers.
-func (s *batch) bufferExecution(executor batchSQL, copyFrom func(context.Context, pgx.Identifier, []string, pgx.CopyFromSource) (int64, error)) BatchExecution {
-	return BatchExecution{
-		Context:      s.innerTransaction.ctx,
-		Kinds:        s.innerTransaction.kindMapper,
-		ResolveGraph: s.resolveBufferGraph,
-		ExecSQL:      executor.Exec,
-		QuerySQL:     executor.Query,
-		CopyFrom:     copyFrom,
-		QueryAST: func(syntax *cypher.RegularQuery) graph.Result {
-			return s.innerTransaction.executeBuilderQuery(syntax, s.innerTransaction.targetGraphID, false).result
+// runBufferMutation borrows the native connection and its current graph selection.
+func (s *batch) runBufferMutation(ctx context.Context, _ *graph.Graph, work func(BatchExecution) error) error {
+	owner := s.innerTransaction
+	executor := owner.driver()
+	return work(BatchExecution{
+		Context: ctx,
+		Kinds:   owner.kindMapper,
+		ResolveGraph: func() (model.Graph, error) {
+			if err := owner.serviceKinds(); err != nil {
+				return model.Graph{}, err
+			}
+			return owner.getTargetGraph()
 		},
-	}
+		ExecSQL:  executor.Exec,
+		QuerySQL: executor.Query,
+		CopyFrom: owner.conn.Conn().CopyFrom,
+		atomic:   s.runPrivateBufferSQL,
+	})
 }
 
 // runPrivateBufferSQL preserves legacy bulk atomicity after metadata has been prepared.
 // Enterprise consumers never use this callback; their runner already owns SQL.
 func (s *batch) runPrivateBufferSQL(work func(BatchExecution) error) error {
-	if tx, err := s.innerTransaction.conn.Begin(s.innerTransaction.ctx); err != nil {
+	outer := s.innerTransaction
+	tx, err := outer.conn.Begin(outer.ctx)
+	if err != nil {
 		return err
-	} else {
-		defer func() { _ = tx.Rollback(s.innerTransaction.ctx) }()
-
-		if err := work(s.bufferExecution(tx, tx.CopyFrom)); err != nil {
-			return err
-		}
-
-		return tx.Commit(s.innerTransaction.ctx)
 	}
+
+	owner := &transaction{
+		ctx:                outer.ctx,
+		schemaManager:      outer.schemaManager,
+		queryExecMode:      outer.queryExecMode,
+		queryResultsFormat: outer.queryResultsFormat,
+		tx:                 tx,
+	}
+	owner.kindMapper = &transactionKindMapper{
+		source:   metadataTransaction{transaction: owner},
+		snapshot: outer.kindMapper.base(),
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(outer.ctx), sqlSessionCleanupTimeout)
+		defer cancel()
+		_ = tx.Rollback(ctx)
+		owner.completeKindMetadata(CommitRejected)
+	}()
+
+	if err := work(BatchExecution{
+		Context:      outer.ctx,
+		Kinds:        owner.kindMapper,
+		ResolveGraph: outer.getTargetGraph,
+		ExecSQL:      tx.Exec,
+		QuerySQL:     tx.Query,
+		CopyFrom:     tx.CopyFrom,
+	}); err != nil {
+		return err
+	}
+	return owner.Commit()
 }
 
-// WithGraph retains the native wrapper after shared graph-switch buffering.
+// WithGraph records each explicit selection once without flushing native buffers.
 func (s *batch) WithGraph(target graph.Graph) graph.Batch {
-	s.MutationBatch.WithGraph(target)
+	if s.usable() == nil {
+		s.innerTransaction.WithGraph(target)
+	}
 	return s
+}
+
+// immediate uses native query dispatch and returns lookup errors to the builder.
+func (s *batch) immediate() liveQuery {
+	owner := s.innerTransaction
+	builder := newLiveQuery(s.ctx, owner, owner.targetGraphID)
+	builder.around = func(work func() error) error {
+		if err := s.usable(); err != nil {
+			return err
+		}
+		return work()
+	}
+	return builder
+}
+
+// Nodes constructs a lazy native builder using this batch's connection and graph.
+func (s *batch) Nodes() graph.NodeQuery {
+	return &nodeQuery{liveQuery: s.immediate()}
+}
+
+// Relationships retains native shortest-path dispatch and batch lifetime checks.
+func (s *batch) Relationships() graph.RelationshipQuery {
+	return &relationshipQuery{liveQuery: s.immediate()}
 }
 
 // Commit flushes shared buffers before completing the native wrapper.

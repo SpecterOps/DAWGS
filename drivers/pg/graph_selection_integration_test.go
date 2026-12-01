@@ -11,8 +11,41 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/specterops/dawgs/drivers/pg/query"
 	"github.com/specterops/dawgs/graph"
+	builder "github.com/specterops/dawgs/query"
 	"github.com/stretchr/testify/require"
 )
+
+// TestNativeBatchLookupAndGraphSelection verifies a handled lookup miss and
+// reuse of the resolved graph across multiple flushes of the same batch.
+func TestNativeBatchLookupAndGraphSelection(t *testing.T) {
+	driver := newV2IntegrationDriver(t, 1, 8, nil)
+	setUpV2IntegrationGraph(t, driver)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	target := v2IntegrationSchema.DefaultGraph
+
+	require.NoError(t, driver.BatchOperation(ctx, func(operation graph.Batch) error {
+		native := operation.(*batch)
+		operation.WithGraph(target)
+		_, err := operation.Nodes().Filter(builder.Equals(builder.NodeProperty("name"), "batch-created")).First()
+		require.ErrorIs(t, err, graph.ErrNoResultsFound)
+
+		resolved := native.innerTransaction.graphTarget.selected
+		require.NotNil(t, resolved)
+		for _, name := range []string{"batch-created", "second-flush"} {
+			require.NoError(t, operation.CreateNode(graph.PrepareNode(graph.NewProperties().Set("name", name), v2IntegrationNodeKind)))
+			require.NoError(t, operation.Commit())
+			require.Same(t, resolved, native.innerTransaction.graphTarget.selected)
+		}
+		operation.WithGraph(target)
+		require.Nil(t, native.innerTransaction.graphTarget.selected)
+		node, err := operation.Nodes().Filter(builder.Equals(builder.NodeProperty("name"), "batch-created")).First()
+		require.NoError(t, err)
+		require.NotZero(t, node.ID)
+		require.NotSame(t, resolved, native.innerTransaction.graphTarget.selected)
+		return nil
+	}))
+}
 
 func TestAssertSchemaCreatesAndReconcilesDeclaredGraphs(t *testing.T) {
 	for _, withDefault := range []bool{false, true} {

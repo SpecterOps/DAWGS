@@ -27,13 +27,7 @@ func InsertNode(ctx context.Context, graphID int32, mapper KindMapper, execute f
 			})
 		)
 
-		defer result.Close()
-
-		if !result.Next() {
-			return nil, result.Error()
-		}
-
-		if err := result.Scan(&node); err != nil {
+		if found, err := scanInsertResult(result, &node); !found || err != nil {
 			return nil, err
 		}
 
@@ -90,18 +84,27 @@ func InsertRelationship(ctx context.Context, graphID int32, mapper KindMapper, e
 			})
 		)
 
-		defer result.Close()
-
-		if !result.Next() {
-			return nil, result.Error()
-		}
-
-		if err := result.Scan(&edge); err != nil {
+		if found, err := scanInsertResult(result, &edge); !found || err != nil {
 			return nil, err
 		}
 
 		return &edge, nil
 	}
+}
+
+// scanInsertResult completes the stream before the caller returns its decoded entity.
+func scanInsertResult(result graph.Result, target any) (_ bool, err error) {
+	defer func() {
+		result.Close()
+		if err == nil {
+			err = result.Error()
+		}
+	}()
+
+	if !result.Next() {
+		return false, nil
+	}
+	return true, result.Scan(target)
 }
 
 // UpdateRelationshipProperties applies pending property changes through supplied SQL.

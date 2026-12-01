@@ -1,0 +1,55 @@
+{
+  "families": [
+    {
+      "name": "node mutations preserve integers beyond float64 precision",
+      "template": "MATCH (n:NumericPrecision {key:'subject'}) SET n.value = $value {{projection}}",
+      "fixture": {
+        "nodes": [
+          {"id": "subject", "kinds": ["NumericPrecision"], "properties": {"key": "subject", "value": 0}}
+        ]
+      },
+      "params": {"value": {"$type": "integer", "value": "9007199254740993"}},
+      "variants": [
+        {
+          "name": "with RETURN",
+          "vars": {"projection": "RETURN n.value, 1.0"},
+          "assert": {"row_values": [[9007199254740993, 1]]},
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:NumericPrecision) RETURN n",
+              "assert": {
+                "node_records": [{"id": "subject", "kinds": ["NumericPrecision"], "props": {"key": "subject", "value": 9007199254740993}}]
+              }
+            }
+          ]
+        },
+        {
+          "name": "without RETURN",
+          "vars": {"projection": ""},
+          "assert": "no_error",
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:NumericPrecision) RETURN n",
+              "assert": {"contains_node_with_props": {"key": "subject", "value": 9007199254740993}}
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "metamorphic": [
+    {
+      "name": "integer literal and parameter have the same exact signature",
+      "fixture": {"nodes": [], "edges": []},
+      "compare": ["ordered_row_values"],
+      "queries": [
+        {"name": "literal", "cypher": "RETURN 9007199254740993 AS wide, 1.0 AS unit"},
+        {
+          "name": "parameter",
+          "cypher": "RETURN $value AS wide, 1 AS unit",
+          "params": {"value": {"$type": "integer", "value": "9007199254740993"}}
+        }
+      ]
+    }
+  ]
+}

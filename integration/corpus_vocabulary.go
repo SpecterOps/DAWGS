@@ -129,8 +129,8 @@ const (
 	// corpusNullSignature represents a null scalar during backend comparisons.
 	corpusNullSignature = "null:"
 
-	// corpusNumberSignatureFormat normalizes scalar numeric representations across backends.
-	corpusNumberSignatureFormat = "number:%g"
+	// corpusNumberSignaturePrefix distinguishes numbers from strings and other scalars.
+	corpusNumberSignaturePrefix = "number:"
 
 	// corpusStringSignaturePrefix distinguishes string scalars from numeric and JSON values.
 	corpusStringSignaturePrefix = "string:"

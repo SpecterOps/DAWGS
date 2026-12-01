@@ -223,6 +223,25 @@ func TestSameExecutableRequiresSameEffectiveTreatment(t *testing.T) {
 	require.True(t, sameExecutable(left, right))
 }
 
+// TestConfirmationRejectsMixedTreatmentRounds checks every round's invocation
+// even when the binary and emitted SQL match the all-raw treatment.
+func TestConfirmationRejectsMixedTreatmentRounds(t *testing.T) {
+	left := []CaseResult{
+		confirmationRecord("path", "incumbent", "shared-binary", time.Millisecond),
+		confirmationRecord("path", "incumbent", "shared-binary", time.Millisecond),
+	}
+	right := []CaseResult{
+		confirmationRecord("path", "candidate", "shared-binary", time.Millisecond),
+		confirmationRecord("path", "candidate", "shared-binary", time.Millisecond),
+	}
+	require.True(t, sameExecutable(left, right))
+
+	right[1].Environment.Invocation = []string{"-" + flagPostgresRuntimePool}
+	require.False(t, sameExecutable(left, right))
+	_, err := buildConfirmationReport(left, right, nil, ConfirmationOptions{Confidence: defaultConfidenceLevel})
+	require.ErrorContains(t, err, "right artifact has inconsistent treatment options")
+}
+
 // TestBuildConfirmationReportSeparatesRuntimePoolTreatments ensures shared SQL
 // and binary fingerprints cannot exempt cache comparisons from causal evidence.
 func TestBuildConfirmationReportSeparatesRuntimePoolTreatments(t *testing.T) {

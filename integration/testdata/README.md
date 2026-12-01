@@ -25,6 +25,10 @@ Fixtures use `properties`, `start_id` and `end_id`. Record assertions instead us
 `relationship_records` contains `{start, end, kind, props}`. Unknown record fields
 are rejected, and the unit suite audits every case/template record expectation.
 
+`numeric_precision_shapes.json` checks exact 64-bit integer results and
+properties after SET and verifies equivalent numeric representations in
+metamorphic comparisons. Assertions retain the precision of JSON numbers.
+
 `create_property_type_shapes.json` checks numeric, Boolean, string and missing
 property copies into node and relationship CREATE maps. Direct properties, WITH
 aliases, ordering and pagination run with and without RETURN. Pagination selects

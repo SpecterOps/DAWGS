@@ -4,6 +4,7 @@ package pg_test
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"os"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
@@ -229,7 +231,7 @@ func TestSQLSessionPostgresCommitDeadlineInterruptsDrain(t *testing.T) {
 	ids, err := metadata.AssertKinds(fixture.context, graph.Kinds{graph.StringKind("Private")})
 	require.NoError(t, err)
 
-	rows, err := fixture.session.QuerySQL(context.Background(), sqlSessionIntegrationStalledQuery)
+	rows, err := fixture.session.QuerySQL(fixture.context, sqlSessionIntegrationStalledQuery)
 	require.NoError(t, err)
 	require.True(t, rows.Next(), "the stream must return an early row before stalling")
 
@@ -259,4 +261,90 @@ func TestSQLSessionPostgresCommitDeadlineInterruptsDrain(t *testing.T) {
 
 	replacement.Release()
 	require.Zero(t, fixture.pool.Stat().AcquiredConns())
+}
+
+// TestSQLSessionPostgresQueryModes observes the actual PostgreSQL result format.
+func TestSQLSessionPostgresQueryModes(t *testing.T) {
+	t.Run("pool default", func(t *testing.T) {
+		fixture := newSQLSessionIntegrationFixtureWithConfig(t, pg.Config{})
+		_, err := fixture.session.ExecSQL(fixture.context, "select $1::int4", int32(42))
+		require.NoError(t, err)
+		rows, err := fixture.session.QuerySQL(fixture.context, "select 42::int4")
+		require.NoError(t, err)
+		defer rows.Close()
+		value, err := pgx.CollectExactlyOneRow(rows, pgx.RowTo[int32])
+		require.NoError(t, err)
+		require.Equal(t, int32(42), value)
+	})
+	t.Run("binary override", func(t *testing.T) {
+		fixture := newSQLSessionIntegrationFixtureWithConfig(t, pg.Config{QueryExecMode: pgx.QueryExecModeExec})
+		binary := pgx.QueryResultFormatsByOID{pgtype.Int4OID: pgx.BinaryFormatCode}
+		_, err := fixture.session.QuerySQL(fixture.context, "select 42::int4", binary)
+		require.ErrorContains(t, err, "does not support binary result formats")
+
+		rows, err := fixture.session.QuerySQL(fixture.context, "select 42::int4", pgx.QueryExecModeDescribeExec, binary)
+		require.NoError(t, err)
+		defer rows.Close()
+		require.True(t, rows.Next(), "%v", rows.Err())
+		require.EqualValues(t, pgx.BinaryFormatCode, rows.FieldDescriptions()[0].Format)
+		require.Equal(t, []byte{0, 0, 0, 42}, rows.RawValues()[0])
+	})
+}
+
+type sqlSessionFailingDecodeCodec struct {
+	pgtype.Int4Codec
+	err error
+}
+
+func (s sqlSessionFailingDecodeCodec) DecodeValue(*pgtype.Map, uint32, int16, []byte) (any, error) {
+	return nil, s.err
+}
+
+type sqlSessionDecodeTracer struct {
+	decodeErr error
+}
+
+func (s sqlSessionDecodeTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if data.SQL == sqlSessionIntegrationStalledQuery && s.decodeErr != nil {
+		conn.TypeMap().RegisterType(&pgtype.Type{
+			Name: "int4", OID: pgtype.Int4OID, Codec: sqlSessionFailingDecodeCodec{err: s.decodeErr},
+		})
+	}
+	return ctx
+}
+
+func (sqlSessionDecodeTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestSQLSessionPostgresDecodeFailureInterruptsDrain verifies the client-side
+// error is retained while a live server stream is interrupted.
+func TestSQLSessionPostgresDecodeFailureInterruptsDrain(t *testing.T) {
+	for _, operation := range []string{"Scan", "Values"} {
+		t.Run(operation, func(t *testing.T) {
+			tracer := sqlSessionDecodeTracer{}
+			if operation == "Values" {
+				tracer.decodeErr = errors.New("test int4 codec could not decode")
+			}
+			fixture := newSQLSessionIntegrationFixtureWithConfig(t, pg.Config{QueryExecMode: pgx.QueryExecModeExec}, tracer)
+			require.NoError(t, fixture.session.BeginSQL(fixture.context))
+			rows, err := fixture.session.QuerySQL(fixture.context, sqlSessionIntegrationStalledQuery)
+			require.NoError(t, err)
+			require.True(t, rows.Next(), "the stream must return an early row before stalling")
+
+			started := time.Now()
+			if operation == "Scan" {
+				var number int32
+				err = rows.Scan(&number)
+				require.ErrorContains(t, err, "number of destinations")
+			} else {
+				_, err = rows.Values()
+				require.ErrorIs(t, err, tracer.decodeErr)
+			}
+			require.Less(t, time.Since(started), sqlSessionIntegrationDrainLimit)
+			require.ErrorIs(t, rows.Err(), err)
+
+			outcome, commitErr := fixture.session.CommitSQL(fixture.context)
+			require.Equal(t, pg.CommitRejected, outcome)
+			require.ErrorIs(t, commitErr, err)
+		})
+	}
 }

@@ -266,17 +266,17 @@ func BenchmarkKindMetadata(b *testing.B) {
 			})
 			b.Run("unchanged_commit", func(b *testing.B) {
 				b.ReportAllocs()
-				owner := &transaction{
-					tx: benchmarkKindTransaction{},
-					kindMapper: &transactionKindMapper{
+				for i := 0; i < b.N; i++ {
+					owner := &transaction{tx: benchmarkKindTransaction{}, schemaManager: manager}
+					owner.kindMapper = &transactionKindMapper{
 						source: metadataTransaction{
-							transaction: tx,
+							transaction: owner,
 						},
 						snapshot: manager.kindCache.current.Load(),
-					},
-				}
-				for i := 0; i < b.N; i++ {
-					owner.Commit()
+					}
+					if err := owner.Commit(); err != nil {
+						b.Fatal(err)
+					}
 				}
 			})
 			b.Run("result_lookup", func(b *testing.B) {

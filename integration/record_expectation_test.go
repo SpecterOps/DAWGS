@@ -20,7 +20,7 @@ func TestRecordExpectationsRejectUnknownFields(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"id":"a","kinds":["Input"],"props":{"score":2}}`), &node))
 	require.Equal(t, "a", node.ID)
 	require.Equal(t, []string{"Input"}, node.Kinds)
-	require.Equal(t, float64(2), node.Props["score"])
+	require.Equal(t, json.Number("2"), node.Props["score"])
 	var edge edgeExpectation
 	require.NoError(t, json.Unmarshal([]byte(`{"start":"a","end":"b","kind":"Link","props":{"flag":false}}`), &edge))
 	require.Equal(t, "a", edge.Start)

@@ -13,6 +13,7 @@ import (
 	"math/rand"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -173,6 +174,14 @@ func buildConfirmationReport(left, right []CaseResult, aa *AAResolutionReport, o
 	}
 	if options.BootstrapCount < 1 {
 		return ConfirmationReport{}, fmt.Errorf("bootstrap count must be positive")
+	}
+	for _, artifact := range []struct {
+		name    string
+		records []CaseResult
+	}{{"left", left}, {"right", right}} {
+		if !consistentTreatmentOptions(artifact.records) {
+			return ConfirmationReport{}, fmt.Errorf("%s artifact has inconsistent treatment options", artifact.name)
+		}
 	}
 	leftSeries, rightSeries := collectWarmSeries(left), collectWarmSeries(right)
 	blockAA := sameExecutable(left, right)
@@ -578,28 +587,55 @@ func sameExecutable(left, right []CaseResult) bool {
 
 // effectiveTreatmentIdentity derives the stable identity used to compare effective treatment.
 func effectiveTreatmentIdentity(records []CaseResult) string {
-	if len(records) == 0 || records[0].Environment == nil || records[0].Environment.BinarySHA256 == "" {
+	if len(records) == 0 || records[0].Environment == nil || records[0].Environment.BinarySHA256 == "" || !consistentTreatmentOptions(records) {
 		return ""
 	}
-	identity := []string{"binary=" + records[0].Environment.BinarySHA256}
-	for _, argument := range records[0].Environment.Invocation {
-		if strings.Contains(argument, legacyTopologyCacheFlag) ||
-			strings.Contains(argument, flagPostgresRuntimePool) ||
-			strings.Contains(argument, "postgres-force-shortest-executor") ||
-			strings.Contains(argument, "postgres-force-expansion-strategy") ||
-			strings.Contains(argument, "postgres-expansion-orientation") ||
-			strings.Contains(argument, "reference-arm") {
-			identity = append(identity, "option="+argument)
-		}
-	}
+	binary := records[0].Environment.BinarySHA256
+	identity := append([]string{"binary=" + binary}, treatmentOptions(records[0].Environment)...)
 	fingerprints := make([]string, 0, len(records))
 	for _, record := range records {
+		if record.Environment == nil || record.Environment.BinarySHA256 != binary {
+			return ""
+		}
 		fingerprints = append(fingerprints, record.Dataset+"/"+record.Name+"="+record.SQLFingerprint)
 	}
 	sort.Strings(fingerprints)
 	identity = append(identity, fingerprints...)
 	digest := sha256.Sum256([]byte(strings.Join(identity, "\n")))
 	return hex.EncodeToString(digest[:])
+}
+
+// consistentTreatmentOptions checks every record, including rounds of an existing artifact.
+func consistentTreatmentOptions(records []CaseResult) bool {
+	if len(records) == 0 {
+		return true
+	}
+	expected := treatmentOptions(records[0].Environment)
+	for _, record := range records[1:] {
+		if !slices.Equal(expected, treatmentOptions(record.Environment)) {
+			return false
+		}
+	}
+	return true
+}
+
+// treatmentOptions extracts invocation flags that change the executable's treatment.
+func treatmentOptions(environment *RunEnvironment) []string {
+	if environment == nil {
+		return nil
+	}
+	var options []string
+	for _, argument := range environment.Invocation {
+		if strings.Contains(argument, legacyTopologyCacheFlag) ||
+			strings.Contains(argument, flagPostgresRuntimePool) ||
+			strings.Contains(argument, "postgres-force-shortest-executor") ||
+			strings.Contains(argument, "postgres-force-expansion-strategy") ||
+			strings.Contains(argument, "postgres-expansion-orientation") ||
+			strings.Contains(argument, "reference-arm") {
+			options = append(options, "option="+argument)
+		}
+	}
+	return options
 }
 
 // writeConfirmationReport emits indented JSON to stdout or atomically replaces the requested output file.

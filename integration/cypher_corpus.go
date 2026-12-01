@@ -19,14 +19,16 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -602,7 +604,9 @@ func decodeAssertionValue[T any](t *testing.T, key string, raw json.RawMessage) 
 	t.Helper()
 
 	var value T
-	if err := json.Unmarshal(raw, &value); err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
 		t.Fatalf("failed to decode assertion %q: %v", key, err)
 	}
 
@@ -829,11 +833,9 @@ func asInt64(value any) (int64, bool) {
 			return int64(typedValue), true
 		}
 	case float32:
-		if math.Trunc(float64(typedValue)) == float64(typedValue) {
-			return int64(typedValue), true
-		}
+		return asInt64(float64(typedValue))
 	case float64:
-		if math.Trunc(typedValue) == typedValue {
+		if typedValue >= -0x1p63 && typedValue < 0x1p63 && math.Trunc(typedValue) == typedValue {
 			return int64(typedValue), true
 		}
 	}
@@ -860,54 +862,79 @@ func rowScalarSignature(values []any) string {
 // scalarSignature canonicalizes nil, numeric, string, boolean, and JSON-backed
 // values for backend-independent comparisons.
 func scalarSignature(value any) string {
-	if value == nil {
-		return corpusNullSignature
-	}
-
-	if number, ok := asFloat64(value); ok {
-		return fmt.Sprintf(corpusNumberSignatureFormat, number)
-	}
-
 	switch typedValue := value.(type) {
+	case nil:
+		return corpusNullSignature
 	case string:
 		return corpusStringSignaturePrefix + typedValue
 	case bool:
 		return fmt.Sprintf(corpusBooleanSignatureFormat, typedValue)
+	case float32:
+		return corpusNumberSignaturePrefix + canonicalFloat(float64(typedValue), 32)
+	case float64:
+		return corpusNumberSignaturePrefix + canonicalFloat(typedValue, 64)
 	default:
 		if encoded, err := json.Marshal(typedValue); err == nil {
-			if signature, ok := jsonNumberSignature(encoded); ok {
-				return signature
-			}
-
-			return fmt.Sprintf(corpusJSONSignatureFormat, encoded)
+			return jsonValueSignature(encoded)
 		}
 
 		return fmt.Sprintf(corpusFallbackSignatureFormat, typedValue, typedValue)
 	}
 }
 
-// jsonNumberSignature recognizes a JSON number and returns its canonical
-// numeric signature.
-func jsonNumberSignature(encoded []byte) (string, bool) {
-	decoder := json.NewDecoder(strings.NewReader(string(encoded)))
+// jsonValueSignature keeps JSON integers exact and normalizes numbers in arrays and objects.
+func jsonValueSignature(encoded []byte) string {
+	decoder := json.NewDecoder(bytes.NewReader(encoded))
 	decoder.UseNumber()
 
 	var decoded any
-	if err := decoder.Decode(&decoded); err != nil {
-		return "", false
+	if err := decoder.Decode(&decoded); err == nil {
+		switch value := decoded.(type) {
+		case json.Number:
+			return corpusNumberSignaturePrefix + canonicalDecimal(value.String())
+		case []any, map[string]any:
+			if normalized, err := json.Marshal(normalizeJSONDecimals(value)); err == nil {
+				encoded = normalized
+			}
+		}
 	}
+	return fmt.Sprintf(corpusJSONSignatureFormat, encoded)
+}
 
-	number, ok := decoded.(json.Number)
+// normalizeJSONDecimals rewrites numeric tokens in the decoder's owned JSON value.
+func normalizeJSONDecimals(value any) any {
+	switch typed := value.(type) {
+	case json.Number:
+		return json.Number(canonicalDecimal(typed.String()))
+	case []any:
+		for index, item := range typed {
+			typed[index] = normalizeJSONDecimals(item)
+		}
+	case map[string]any:
+		for key, item := range typed {
+			typed[key] = normalizeJSONDecimals(item)
+		}
+	}
+	return value
+}
+
+// canonicalFloat retains exact integral floats and uses their round-trip decimal
+// representation for fractional values.
+func canonicalFloat(value float64, bits int) string {
+	if math.Trunc(value) == value {
+		return canonicalDecimal(strconv.FormatFloat(value, 'f', 0, bits))
+	}
+	return canonicalDecimal(strconv.FormatFloat(value, 'g', -1, bits))
+}
+
+// canonicalDecimal compares equivalent decimal encodings without rounding through float64.
+func canonicalDecimal(number string) string {
+	value, ok := new(big.Rat).SetString(number)
 	if !ok {
-		return "", false
+		return number
 	}
-
-	value, err := number.Float64()
-	if err != nil {
-		return "", false
-	}
-
-	return fmt.Sprintf(corpusNumberSignatureFormat, value), true
+	precision, _ := value.FloatPrec()
+	return value.FloatString(precision)
 }
 
 // assertContainsNodeWithProp requires any returned node to contain key with the expected string value.
@@ -1513,55 +1540,12 @@ func propertiesMatch(properties *graph.Properties, expected map[string]any) bool
 
 	for key, expectedValue := range expected {
 		actualValue := properties.Get(key).Any()
-		if !valuesEqual(actualValue, expectedValue) {
+		if scalarSignature(actualValue) != scalarSignature(expectedValue) {
 			return false
 		}
 	}
 
 	return true
-}
-
-// valuesEqual compares numeric values across concrete widths and delegates all other values to deep equality.
-func valuesEqual(actual, expected any) bool {
-	if actualNumber, actualIsNumber := asFloat64(actual); actualIsNumber {
-		if expectedNumber, expectedIsNumber := asFloat64(expected); expectedIsNumber {
-			return actualNumber == expectedNumber
-		}
-	}
-
-	return reflect.DeepEqual(actual, expected)
-}
-
-// asFloat64 converts supported numeric representations to a common comparison value.
-func asFloat64(value any) (float64, bool) {
-	switch typedValue := value.(type) {
-	case int:
-		return float64(typedValue), true
-	case int8:
-		return float64(typedValue), true
-	case int16:
-		return float64(typedValue), true
-	case int32:
-		return float64(typedValue), true
-	case int64:
-		return float64(typedValue), true
-	case uint:
-		return float64(typedValue), true
-	case uint8:
-		return float64(typedValue), true
-	case uint16:
-		return float64(typedValue), true
-	case uint32:
-		return float64(typedValue), true
-	case uint64:
-		return float64(typedValue), true
-	case float32:
-		return float64(typedValue), true
-	case float64:
-		return typedValue, true
-	default:
-		return 0, false
-	}
 }
 
 // assertStringMultiset compares string collections after sorting copies and reports label on mismatch.

@@ -1591,8 +1591,9 @@ forced selectors, reference captures, or concurrency side measurements.
 Plan capture and raw SQL replays use a repeatable-read transaction when the
 compiler selects budgeted compact all-shortest search.
 
-GraphBench reports can distinguish the retired `-postgres-topology-cache` flag
-in previously captured artifacts.
+Every round in an appended series or confirmation artifact must use the same
+treatment options. Confirmation reports also distinguish the retired
+`-postgres-topology-cache` flag in previously captured artifacts.
 
 ### Existing canonical SP-I1 qualification result
 

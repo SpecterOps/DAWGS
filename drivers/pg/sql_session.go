@@ -1,8 +1,11 @@
 package pg
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -190,6 +193,10 @@ func acquireSQLSession(ctx context.Context, pool *pgxpool.Pool, config Config, b
 		}, config)
 		session.pool = pool
 		session.physicalConnection = connection.Conn()
+		if err := session.validateQueryOptions(nil); err != nil {
+			connection.Release()
+			return nil, err
+		}
 		return session, nil
 	}
 }
@@ -238,15 +245,14 @@ func (s *pooledSQLSession) ExecSQL(ctx context.Context, statement string, argume
 	if executor, err := s.executor(); err != nil {
 		return pgconn.CommandTag{}, err
 	} else {
-		queryArguments := append([]any{s.config.QueryExecMode}, arguments...)
+		if s.config.QueryExecMode != 0 {
+			arguments = append([]any{s.config.QueryExecMode}, arguments...)
+		}
 		if s.tx != nil {
 			s.transactionSQLIssued = true
 		}
-		if command, err := executor.Exec(ctx, statement, queryArguments...); err != nil {
-			if s.tx != nil {
-				s.rowErr = errors.Join(s.rowErr, err)
-			}
-
+		if command, err := executor.Exec(ctx, statement, arguments...); err != nil {
+			s.recordSQLFailure(err)
 			return pgconn.CommandTag{}, err
 		} else {
 			return command, nil
@@ -254,27 +260,98 @@ func (s *pooledSQLSession) ExecSQL(ctx context.Context, statement string, argume
 	}
 }
 
+// recordSQLFailure prevents an ignored execution or result error from reaching COMMIT.
+func (s *pooledSQLSession) recordSQLFailure(err error) {
+	if err != nil && s.tx != nil {
+		s.rowErr = errors.Join(s.rowErr, err)
+	}
+}
+
+// validateQueryOptions examines the same leading options as pgx, where caller
+// overrides take precedence over session defaults.
+func (s *pooledSQLSession) validateQueryOptions(arguments []any) error {
+	mode, formats := s.config.QueryExecMode, s.config.QueryResultFormats
+	modeSpecified := mode != 0
+	var formatsByOID pgx.QueryResultFormatsByOID
+
+options:
+	for _, argument := range arguments {
+		switch option := argument.(type) {
+		case pgx.QueryExecMode:
+			mode, modeSpecified = option, true
+		case pgx.QueryResultFormats:
+			formats = option
+		case pgx.QueryResultFormatsByOID:
+			formatsByOID = option
+		case pgx.QueryRewriter:
+		default:
+			break options
+		}
+	}
+	if modeSpecified {
+		switch mode {
+		case pgx.QueryExecModeCacheStatement, pgx.QueryExecModeCacheDescribe, pgx.QueryExecModeDescribeExec,
+			pgx.QueryExecModeExec, pgx.QueryExecModeSimpleProtocol:
+		default:
+			return fmt.Errorf("unsupported query execution mode %d", mode)
+		}
+	}
+
+	formatCodes := slices.Values(formats)
+	if formatsByOID != nil {
+		formatCodes = maps.Values(formatsByOID)
+	}
+	binary := false
+	for code := range formatCodes {
+		switch code {
+		case pgx.TextFormatCode:
+		case pgx.BinaryFormatCode:
+			binary = true
+		default:
+			return fmt.Errorf("unsupported query result format %d", code)
+		}
+	}
+	if binary {
+		if !modeSpecified && s.physicalConnection != nil {
+			mode = s.physicalConnection.Config().DefaultQueryExecMode
+		}
+		if mode == pgx.QueryExecModeExec || mode == pgx.QueryExecModeSimpleProtocol {
+			return fmt.Errorf("query execution mode %s does not support binary result formats", mode)
+		}
+	}
+	return nil
+}
+
 // QuerySQL owns each row stream until it closes, exhausts, or the SQL unit ends.
 func (s *pooledSQLSession) QuerySQL(ctx context.Context, statement string, arguments ...any) (pgx.Rows, error) {
 	if executor, err := s.executor(); err != nil {
 		return nil, err
 	} else {
-		var (
-			queryContext, cancel = context.WithCancel(ctx)
-			queryArguments       = append([]any{s.config.QueryExecMode, slices.Clone(s.config.QueryResultFormats)}, arguments...)
-		)
+		if err := s.validateQueryOptions(arguments); err != nil {
+			s.recordSQLFailure(err)
+			return nil, err
+		}
+		if s.config.QueryExecMode != 0 || s.config.QueryResultFormats != nil {
+			options := make([]any, 0, 2+len(arguments))
+			if s.config.QueryExecMode != 0 {
+				options = append(options, s.config.QueryExecMode)
+			}
+			if s.config.QueryResultFormats != nil {
+				options = append(options, slices.Clone(s.config.QueryResultFormats))
+			}
+			arguments = append(options, arguments...)
+		}
+
+		queryContext, cancel := context.WithCancel(ctx)
 		if s.tx != nil {
 			s.transactionSQLIssued = true
 		}
-		if rows, err := executor.Query(queryContext, statement, queryArguments...); err != nil {
+		if rows, err := executor.Query(queryContext, statement, arguments...); err != nil {
 			cancel()
 			if rows != nil {
 				s.trackRows(rows, cancel).Close()
 			}
-			if s.tx != nil {
-				s.rowErr = errors.Join(s.rowErr, err)
-			}
-
+			s.recordSQLFailure(err)
 			return nil, err
 		} else {
 			return s.trackRows(rows, cancel), nil
@@ -321,9 +398,7 @@ func (s *pooledSQLSession) closeStreams(ctx context.Context, pending []*sqlSessi
 
 		if err := ctx.Err(); err != nil {
 			s.discardConnection = true
-			if s.tx != nil {
-				s.rowErr = errors.Join(s.rowErr, err)
-			}
+			s.recordSQLFailure(err)
 			drainErr = err
 		}
 	}()
@@ -392,9 +467,12 @@ func (s *pooledSQLSession) CommitSQL(ctx context.Context) (CommitOutcome, error)
 	}
 	defer func() { s.completeMetadata(s.outcome) }()
 
-	drainErr := s.closeRows(ctx)
 	s.committed = true
-	if drainErr != nil {
+	if s.discardConnection {
+		s.outcome, s.commitErr = CommitRejected, errors.Join(ErrSQLSessionUncertain, s.rowErr)
+		return s.outcome, s.commitErr
+	}
+	if drainErr := s.closeRows(ctx); drainErr != nil {
 		s.outcome, s.commitErr = CommitRejected, drainErr
 		return s.outcome, s.commitErr
 	}
@@ -406,7 +484,9 @@ func (s *pooledSQLSession) CommitSQL(ctx context.Context) (CommitOutcome, error)
 	s.commitErr = s.tx.Commit(ctx)
 	s.tx = nil
 	s.outcome = classifySQLCommit(s.commitErr)
-	s.discardConnection = s.outcome == CommitUnknown
+	if s.outcome == CommitUnknown {
+		s.discardConnection = true
+	}
 	return s.outcome, s.commitErr
 }
 
@@ -498,6 +578,9 @@ type sqlSessionRows struct {
 	// readErr preserves client-side scan or decoding failures that pgx may not retain.
 	readErr error
 
+	// hasRow permits raw decoding only while a current row is available.
+	hasRow bool
+
 	// closeOnce prevents duplicate cleanup when callers and session completion both close rows.
 	closeOnce sync.Once
 }
@@ -508,12 +591,11 @@ func (s *sqlSessionRows) close() {
 		defer s.cancel()
 
 		s.Rows.Close()
+		s.hasRow = false
 		s.session.rowsLock.Lock()
 		defer s.session.rowsLock.Unlock()
 
-		if err := s.Err(); err != nil && s.session.tx != nil {
-			s.session.rowErr = errors.Join(s.session.rowErr, err)
-		}
+		s.session.recordSQLFailure(s.Rows.Err())
 		delete(s.session.rows, s)
 	})
 }
@@ -528,7 +610,8 @@ func (s *sqlSessionRows) Close() {
 
 // Next releases bookkeeping when pgx exhausts or fails the row stream.
 func (s *sqlSessionRows) Next() bool {
-	if s.Rows.Next() {
+	s.hasRow = s.Rows.Next()
+	if s.hasRow {
 		return true
 	}
 
@@ -547,22 +630,85 @@ func (s *sqlSessionRows) Err() error {
 
 // Scan releases failed scans immediately so ignored decoding errors cannot reach commit.
 func (s *sqlSessionRows) Scan(destinations ...any) error {
-	if err := s.Rows.Scan(destinations...); err != nil {
-		s.readErr = err
-		s.Close()
+	if err := s.scan(destinations...); err != nil {
+		s.failDecode(err)
 		return err
 	}
 
 	return nil
 }
 
+// failDecode retains the error even if a custom scanner already closed the stream.
+func (s *sqlSessionRows) failDecode(err error) {
+	if s.readErr == nil {
+		s.readErr = err
+		s.session.recordSQLFailure(err)
+	}
+	s.Close()
+}
+
+// scan decodes live pgx rows without letting pgx drain the stream on a decoding error.
+// The wrapper closes failed rows under the session's cleanup deadline.
+func (s *sqlSessionRows) scan(destinations ...any) error {
+	conn := s.Rows.Conn()
+	if conn == nil {
+		return s.Rows.Scan(destinations...)
+	}
+	if !s.hasRow {
+		return errors.New("rows has no current row")
+	}
+	if len(destinations) == 1 {
+		if scanner, ok := destinations[0].(pgx.RowScanner); ok {
+			return scanner.ScanRow(s)
+		}
+	}
+	return pgx.ScanRow(conn.TypeMap(), s.FieldDescriptions(), s.RawValues(), destinations...)
+}
+
 // Values captures decoding failures before returning an explicit zero result.
 func (s *sqlSessionRows) Values() ([]any, error) {
-	if values, err := s.Rows.Values(); err != nil {
-		s.readErr = err
-		s.Close()
+	if values, err := s.decodeValues(); err != nil {
+		s.failDecode(err)
 		return nil, err
 	} else {
 		return values, nil
 	}
+}
+
+// decodeValues mirrors pgx's decoding, leaving all stream cleanup to the wrapper.
+func (s *sqlSessionRows) decodeValues() ([]any, error) {
+	conn := s.Rows.Conn()
+	if conn == nil {
+		return s.Rows.Values()
+	}
+	if !s.hasRow {
+		return nil, errors.New("rows has no current row")
+	}
+
+	typeMap := conn.TypeMap()
+	fields, rawValues := s.FieldDescriptions(), s.RawValues()
+	values := make([]any, len(fields))
+	for index, field := range fields {
+		raw := rawValues[index]
+		if raw == nil {
+			continue
+		}
+		if dataType, ok := typeMap.TypeForOID(field.DataTypeOID); ok {
+			value, err := dataType.Codec.DecodeValue(typeMap, field.DataTypeOID, field.Format, raw)
+			if err != nil {
+				return nil, err
+			}
+			values[index] = value
+		} else {
+			switch field.Format {
+			case pgx.TextFormatCode:
+				values[index] = string(raw)
+			case pgx.BinaryFormatCode:
+				values[index] = bytes.Clone(raw)
+			default:
+				return nil, fmt.Errorf("unknown result format %d", field.Format)
+			}
+		}
+	}
+	return values, nil
 }

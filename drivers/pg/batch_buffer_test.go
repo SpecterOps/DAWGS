@@ -129,6 +129,31 @@ func (s *mutationBufferFixture) expectNodeInsert(withIDs bool) {
 	}
 }
 
+// TestMutationBatchKeepsFirstRunnerFailure covers a failure during reentrant work
+// followed by an outer runner failure.
+func TestMutationBatchKeepsFirstRunnerFailure(t *testing.T) {
+	first := errors.New("first SQL unit failed")
+	second := errors.New("outer SQL unit failed")
+	var batch *MutationBatch
+	calls := 0
+	batch = NewMutationBatch(t.Context(), graph.BatchConfig{BatchSize: 1}, func(context.Context, *graph.Graph, func(BatchExecution) error) error {
+		calls++
+		if calls == 1 {
+			_, err := batch.CreateNodes([]*graph.Node{graph.PrepareNode(nil)})
+			require.ErrorIs(t, err, first)
+			return second
+		}
+		return first
+	})
+	defer batch.Close()
+
+	require.NoError(t, batch.CreateNode(graph.PrepareNode(nil)))
+	require.ErrorIs(t, batch.Commit(), second)
+	require.ErrorIs(t, batch.Commit(), first)
+	require.ErrorIs(t, batch.CreateNode(graph.PrepareNode(nil)), first)
+	require.Equal(t, 2, calls)
+}
+
 // TestMutationBatchOrderingAndLazyGraph proves endpoint ordering, graph-switch flushes and no empty units.
 func TestMutationBatchOrderingAndLazyGraph(t *testing.T) {
 	var (

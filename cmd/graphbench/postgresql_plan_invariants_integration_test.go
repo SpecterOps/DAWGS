@@ -922,7 +922,8 @@ func TestPostgreSQLForcedShortestDistanceCancellationReusesSession(t *testing.T)
 	require.NoError(t, connectionHandle.QueryRow(ctx, "select pg_backend_pid()").Scan(&reusedPID))
 	require.Equal(t, backendPID, reusedPID)
 
-	timeoutMS := int64(baseline / cancellationTimeoutDivisor / time.Millisecond)
+	// Reserve half the latency budget for cancellation and response overhead.
+	timeoutMS := int64(min(baseline/cancellationTimeoutDivisor, maximumCancellationLatency/2) / time.Millisecond)
 	if timeoutMS < 1 {
 		t.Skipf("forced distance SQL executes in %s; no representable statement_timeout sits safely below it on this host", baseline)
 	}

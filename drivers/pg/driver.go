@@ -53,11 +53,14 @@ type Config struct {
 	skipKindRefresh bool
 }
 
-// OptionSetQueryExecMode classifies option set query exec mode for downstream policy decisions.
+// OptionSetQueryExecMode selects the protocol and clears binary formats for text-only modes.
 func OptionSetQueryExecMode(queryExecMode pgx.QueryExecMode) graph.TransactionOption {
 	return func(config *graph.TransactionConfig) {
 		if pgCfg, typeOK := config.DriverConfig.(*Config); typeOK {
 			pgCfg.QueryExecMode = queryExecMode
+			if queryExecMode == pgx.QueryExecModeExec || queryExecMode == pgx.QueryExecModeSimpleProtocol {
+				pgCfg.QueryResultFormats = nil
+			}
 		}
 	}
 }
