@@ -6,10 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/specterops/dawgs/cypher/models/pgsql"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/specterops/dawgs/cypher/models/pgsql"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/util/size"
 )
@@ -54,11 +53,14 @@ type Config struct {
 	skipKindRefresh bool
 }
 
-// OptionSetQueryExecMode classifies option set query exec mode for downstream policy decisions.
+// OptionSetQueryExecMode selects the protocol and clears binary formats for text-only modes.
 func OptionSetQueryExecMode(queryExecMode pgx.QueryExecMode) graph.TransactionOption {
 	return func(config *graph.TransactionConfig) {
 		if pgCfg, typeOK := config.DriverConfig.(*Config); typeOK {
 			pgCfg.QueryExecMode = queryExecMode
+			if queryExecMode == pgx.QueryExecModeExec || queryExecMode == pgx.QueryExecModeSimpleProtocol {
+				pgCfg.QueryResultFormats = nil
+			}
 		}
 	}
 }
@@ -100,6 +102,7 @@ func NewDriverWithOptions(graphQueryMemoryLimit size.Size, pool *pgxpool.Pool, o
 		runtime:       runtime,
 		SchemaManager: newSchemaManagerWithOptionsAndProvider(pool, graphQueryMemoryLimit, normalizedOptions, provider),
 	}
+
 }
 
 func normalizeDriverOptions(options DriverOptions) DriverOptions {
@@ -183,7 +186,7 @@ func (s *Driver) BatchOperation(ctx context.Context, batchDelegate graph.BatchDe
 
 	if cfg, err := renderConfig(batchConfig.BatchSize, readWriteTxOptions, nil); err != nil {
 		return err
-	} else if conn, err := s.pool.Acquire(ctx); err != nil {
+	} else if conn, err := acquireSQLConnection(ctx, s.pool, nil); err != nil {
 		return err
 	} else {
 		defer conn.Release()
@@ -196,23 +199,28 @@ func (s *Driver) BatchOperation(ctx context.Context, batchDelegate graph.BatchDe
 			if err := batchDelegate(batch); err != nil {
 				return err
 			}
-
 			return batch.Commit()
 		}
 	}
 }
 
 // Close stops the driver's query caches before releasing its PostgreSQL pool.
-func (s *Driver) Close(ctx context.Context) error {
+func (s *Driver) Close(context.Context) error {
+	if s.runtime != nil {
+		if err := s.runtime.beginNativeClose(); err != nil {
+			return err
+		}
+	}
+
 	if s.SchemaManager != nil {
-		s.SchemaManager.parseCache.Close()
-		s.SchemaManager.compilationCache.Close()
+		s.SchemaManager.Close()
 	}
 	if s.runtime != nil {
 		s.runtime.close()
 	} else if s.pool != nil {
 		s.pool.Close()
 	}
+
 	return nil
 }
 
@@ -257,15 +265,11 @@ func renderConfig(batchWriteSize int, pgxOptions pgx.TxOptions, userOptions []gr
 		option(&graphCfg)
 	}
 
-	if graphCfg.DriverConfig != nil {
-		if pgCfg, typeOK := graphCfg.DriverConfig.(*Config); !typeOK {
-			return nil, fmt.Errorf("invalid driver config type %T", graphCfg.DriverConfig)
-		} else {
-			return pgCfg, nil
-		}
+	if config, err := ResolveTransactionConfig(graphCfg.DriverConfig); err != nil {
+		return nil, err
+	} else {
+		return &config, nil
 	}
-
-	return nil, fmt.Errorf("driver config is nil")
 }
 
 // FetchSchema is not implemented because PostgreSQL schema discovery is owned by SchemaManager.
@@ -342,6 +346,9 @@ func (s *Driver) WarmStatements(ctx context.Context, statements ...string) error
 	if s == nil || s.runtime == nil {
 		return nil
 	}
+	if err := sqlPoolAccessError(s.runtime, nil); err != nil {
+		return err
+	}
 	return s.runtime.warmStatements(ctx, statements...)
 }
 
@@ -351,12 +358,15 @@ func (s *Driver) SetStatementWarmupPolicy(ctx context.Context, statements ...str
 	if s == nil || s.runtime == nil {
 		return nil
 	}
+	if err := sqlPoolAccessError(s.runtime, nil); err != nil {
+		return err
+	}
 	return s.runtime.setStatementWarmupPolicy(ctx, statements...)
 }
 
 // OptimizeStorage runs PostgreSQL storage maintenance on a leased pool connection.
 func (s *Driver) OptimizeStorage(ctx context.Context) error {
-	conn, err := s.pool.Acquire(ctx)
+	conn, err := acquireSQLConnection(ctx, s.pool, nil)
 	if err != nil {
 		return fmt.Errorf("acquire connection for VACUUM: %w", err)
 	}
@@ -370,8 +380,10 @@ func (s *Driver) OptimizeStorage(ctx context.Context) error {
 // transaction after the truncate, allowing callers to atomically recreate any data that must survive the wipe. If retain
 // returns an error the transaction is rolled back and the graph is left untouched.
 func (s *Driver) WipeGraph(ctx context.Context, retain graph.TransactionDelegate) error {
+	const wipeGraphTablesQuery = "truncate table node, edge"
+
 	return s.WriteTransaction(ctx, func(tx graph.Transaction) error {
-		result := tx.Raw("truncate table node, edge;", nil)
+		result := tx.Raw(wipeGraphTablesQuery, nil)
 
 		// Close before issuing further statements: a pgx transaction shares a single connection and cannot run the
 		// retain delegate's queries while these rows remain open.
@@ -487,7 +499,7 @@ func (s *Driver) DeleteRelationshipsByKinds(ctx context.Context, kinds graph.Kin
 // names the delete for the acquire error message; statement and arguments are passed through unchanged so each caller
 // preserves its own SQL, positional arguments, and statement error wrapping.
 func (s *Driver) execDelete(ctx context.Context, label, statement string, arguments ...any) error {
-	conn, err := s.pool.Acquire(ctx)
+	conn, err := acquireSQLConnection(ctx, s.pool, nil)
 	if err != nil {
 		return fmt.Errorf("acquire connection for %s delete: %w", label, err)
 	}

@@ -9,17 +9,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/specterops/dawgs/cypher/models/cypher"
-	"github.com/specterops/dawgs/cypher/models/pgsql"
-	"github.com/specterops/dawgs/cypher/models/pgsql/translate"
-	"github.com/specterops/dawgs/cypher/models/walk"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/specterops/dawgs/cypher/models/cypher"
+	"github.com/specterops/dawgs/cypher/models/pgsql/translate"
+	"github.com/specterops/dawgs/cypher/models/walk"
 	"github.com/specterops/dawgs/drivers/pg/model"
 	"github.com/specterops/dawgs/graph"
-	"github.com/specterops/dawgs/query"
 	"github.com/specterops/dawgs/util/size"
 )
 
@@ -36,6 +33,9 @@ type driver interface {
 
 	// QueryRow executes a statement whose first row is consumed through pgx.Row.
 	QueryRow(ctx context.Context, sql string, arguments ...any) pgx.Row
+
+	// SendBatch pipelines every queued statement through one protocol roundtrip.
+	SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults
 }
 
 // inspectingDriver records SQL and arguments before delegating execution to a connection or transaction.
@@ -62,11 +62,31 @@ func (s inspectingDriver) QueryRow(ctx context.Context, sql string, arguments ..
 	return s.upstreamDriver.QueryRow(ctx, sql, arguments...)
 }
 
+// SendBatch inspects every queued statement and forwards the batch for one
+// pipelined roundtrip.
+func (s inspectingDriver) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
+	for _, queued := range batch.QueuedQueries {
+		inspector().Inspect(queued.SQL, queued.Arguments)
+	}
+	return s.upstreamDriver.SendBatch(ctx, batch)
+}
+
 // transaction binds query execution, schema resolution, and an optional pgx transaction to one graph operation context.
 type transaction struct {
 	// schemaManager resolves target graphs, kind identifiers, and cached Cypher translations.
 	schemaManager *SchemaManager
-	kindMapper    *transactionKindMapper
+
+	// kindMapper retains transaction-local kind assertions until a successful commit.
+	kindMapper *transactionKindMapper
+
+	// kindMetadataCompleted prevents cleanup or repeated completion from changing the first SQL receipt.
+	kindMetadataCompleted bool
+
+	// commitCalled prevents an explicit graph commit and delegate completion from repeating one SQL unit.
+	commitCalled bool
+
+	// commitErr preserves this unit's first SQL completion error.
+	commitErr error
 
 	// translationCache is selected for the physical connection leased by this
 	// transaction. Nil deliberately bypasses translation retention.
@@ -90,12 +110,8 @@ type transaction struct {
 	// isolation is the PostgreSQL snapshot level selected for this transaction.
 	isolation pgx.TxIsoLevel
 
-	// targetSchema identifies the graph selected explicitly for subsequent operations.
-	targetSchema graph.Graph
-
-	// targetSchemaSet distinguishes an explicit target from the zero-value graph schema.
-	targetSchemaSet bool
-	selectedGraph   *model.Graph
+	// graphTarget retains lazy explicit selection and a resolved graph definition.
+	graphTarget GraphTarget
 
 	// topologyRouteDecisions is transaction-owned shadow routing state. It is
 	// allocated only after an explicit stable-snapshot transaction begins.
@@ -129,13 +145,17 @@ func newTransactionWrapper(ctx context.Context, conn *pgxpool.Conn, schemaManage
 		ctx:                ctx,
 		conn:               conn,
 		isolation:          cfg.Options.IsoLevel,
-		targetSchemaSet:    false,
 		traversalLimits: traversalLimitScope{
 			limits: schemaManager.traversalLimits,
 		},
 	}
 
-	wrapper.kindMapper = &transactionKindMapper{tx: wrapper, snapshot: schemaManager.kindCache.current.Load()}
+	wrapper.kindMapper = &transactionKindMapper{
+		source: metadataTransaction{
+			transaction: wrapper,
+		},
+		snapshot: schemaManager.kindCache.current.Load(),
+	}
 	if !cfg.skipKindRefresh {
 		if err := wrapper.serviceKinds(); err != nil {
 			return nil, err
@@ -145,7 +165,7 @@ func newTransactionWrapper(ctx context.Context, conn *pgxpool.Conn, schemaManage
 		if pgxTx, err := conn.BeginTx(ctx, cfg.Options); err != nil {
 			return nil, err
 		} else {
-			wrapper.tx = pgxTx
+			wrapper.setSQLTransaction(pgxTx)
 		}
 	}
 	if wrapper.tx != nil && stableSnapshotIsolation(wrapper.isolation) {
@@ -180,9 +200,7 @@ func (s *transaction) GraphQueryMemoryLimit() size.Size {
 
 // WithGraph selects schema as the target graph for subsequent operations.
 func (s *transaction) WithGraph(schema graph.Graph) graph.Transaction {
-	s.selectedGraph = nil
-	s.targetSchema = schema
-	s.targetSchemaSet = true
+	s.graphTarget.Set(schema)
 
 	return s
 }
@@ -196,9 +214,12 @@ func (s *transaction) Close() {
 
 	s.invalidateTopologyRouteDecisions()
 	if s.tx != nil {
-		s.tx.Rollback(s.ctx)
+		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = s.tx.Rollback(cleanup)
+		cancel()
 		s.tx = nil
 	}
+	s.completeKindMetadata(CommitRejected)
 
 	if err := s.traversalLimits.restore(s.ctx, s.driver()); err != nil {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(s.ctx), traversalLimitCleanupTimeout)
@@ -216,23 +237,9 @@ func (s *transaction) Close() {
 // getTargetGraph resolves the explicitly selected graph or falls back to the
 // driver's default graph.
 func (s *transaction) getTargetGraph() (model.Graph, error) {
-	if !s.targetSchemaSet {
-		// Look for a default graph target
-		if defaultGraph, hasDefaultGraph := s.schemaManager.DefaultGraph(); !hasDefaultGraph {
-			return model.Graph{}, fmt.Errorf("driver operation requires a graph target to be set")
-		} else {
-			return defaultGraph, nil
-		}
-	}
-
-	if s.selectedGraph != nil {
-		return *s.selectedGraph, nil
-	}
-	selected, err := s.schemaManager.SelectGraph(s, s.targetSchema.Name)
-	if err == nil {
-		s.selectedGraph = &selected
-	}
-	return selected, err
+	return s.graphTarget.Resolve(s.schemaManager.DefaultGraph, func(schema graph.Graph) (model.Graph, error) {
+		return s.schemaManager.SelectGraph(s, schema.Name)
+	})
 }
 
 // targetGraphID resolves the database ID of the transaction's explicit or default graph target.
@@ -249,150 +256,45 @@ func (s *transaction) CreateNode(properties *graph.Properties, kinds ...graph.Ki
 	s.invalidateTopologyRouteDecisions()
 	if err := s.serviceKinds(); err != nil {
 		return nil, err
-	}
-	if graphTarget, err := s.getTargetGraph(); err != nil {
-		return nil, err
-	} else if kindIDSlice, err := s.kindMapper.AssertKinds(s.ctx, kinds); err != nil {
-		return nil, err
-	} else if propertiesJSONB, err := pgsql.PropertiesToJSONB(properties); err != nil {
+	} else if target, err := s.getTargetGraph(); err != nil {
 		return nil, err
 	} else {
-		var (
-			node   graph.Node
-			result = s.raw(createNodeStatement, map[string]any{
-				"graph_id":   graphTarget.ID,
-				"kind_ids":   kindIDSlice,
-				"properties": propertiesJSONB,
-			})
-		)
-
-		defer result.Close()
-
-		if !result.Next() {
-			return nil, result.Error()
-		}
-
-		return &node, result.Scan(&node)
+		return InsertNode(s.ctx, target.ID, s.kindMapper, s.raw, properties, kinds...)
 	}
 }
 
 // UpdateNode applies a node's pending kind and property changes to the target graph.
 func (s *transaction) UpdateNode(node *graph.Node) error {
 	s.invalidateTopologyRouteDecisions()
-	var (
-		properties       = node.Properties
-		updateStatements []graph.Criteria
-	)
-
-	if addedKinds := node.AddedKinds; len(addedKinds) > 0 {
-		updateStatements = append(updateStatements, query.AddKinds(query.Node(), addedKinds))
-	}
-
-	if deletedKinds := node.DeletedKinds; len(deletedKinds) > 0 {
-		updateStatements = append(updateStatements, query.DeleteKinds(query.Node(), deletedKinds))
-	}
-
-	if modifiedProperties := properties.ModifiedProperties(); len(modifiedProperties) > 0 {
-		updateStatements = append(updateStatements, query.SetProperties(query.Node(), modifiedProperties))
-	}
-
-	if deletedProperties := properties.DeletedProperties(); len(deletedProperties) > 0 {
-		updateStatements = append(updateStatements, query.DeleteProperties(query.Node(), deletedProperties...))
-	}
-
-	return s.Nodes().Filter(query.Equals(query.NodeID(), node.ID)).Query(func(results graph.Result) error {
-		// We don't need to exhaust the result set as the defered close with discard it for us
-		return results.Error()
-	}, updateStatements...)
+	return ApplyNodeUpdates(s.Nodes(), node)
 }
 
-// Nodes creates a node query scoped to the transaction's current graph target.
+// Nodes creates a lazy node builder retaining this transaction's execution.
 func (s *transaction) Nodes() graph.NodeQuery {
 	return &nodeQuery{
 		liveQuery: newLiveQuery(s.ctx, s, s.targetGraphID),
 	}
 }
 
-// CreateRelationshipByIDs inserts a relationship with the supplied endpoints, kind, and properties.
+// CreateRelationshipByIDs inserts a relationship with the supplied endpoints, kind and properties.
 func (s *transaction) CreateRelationshipByIDs(startNodeID, endNodeID graph.ID, kind graph.Kind, properties *graph.Properties) (*graph.Relationship, error) {
 	s.invalidateTopologyRouteDecisions()
 	if err := s.serviceKinds(); err != nil {
 		return nil, err
-	}
-	if graphTarget, err := s.getTargetGraph(); err != nil {
-		return nil, err
-	} else if kindIDSlice, err := s.kindMapper.AssertKinds(s.ctx, graph.Kinds{kind}); err != nil {
-		return nil, err
-	} else if propertiesJSONB, err := pgsql.PropertiesToJSONB(properties); err != nil {
+	} else if target, err := s.getTargetGraph(); err != nil {
 		return nil, err
 	} else {
-		var (
-			edge   graph.Relationship
-			result = s.raw(createEdgeStatement, map[string]any{
-				"graph_id":   graphTarget.ID,
-				"start_id":   startNodeID,
-				"end_id":     endNodeID,
-				"kind_id":    kindIDSlice[0],
-				"properties": propertiesJSONB,
-			})
-		)
-
-		defer result.Close()
-
-		if !result.Next() {
-			return nil, result.Error()
-		}
-
-		return &edge, result.Scan(&edge)
+		return InsertRelationship(s.ctx, target.ID, s.kindMapper, s.raw, startNodeID, endNodeID, kind, properties)
 	}
 }
 
-// UpdateRelationship applies a relationship's pending property changes to the target graph.
+// UpdateRelationship preserves native property-only updates without graph or metadata lookup.
 func (s *transaction) UpdateRelationship(relationship *graph.Relationship) error {
 	s.invalidateTopologyRouteDecisions()
-	var (
-		modifiedProperties    = relationship.Properties.ModifiedProperties()
-		deletedProperties     = relationship.Properties.DeletedProperties()
-		numModifiedProperties = len(modifiedProperties)
-		numDeletedProperties  = len(deletedProperties)
-
-		statement string
-		arguments []any
-	)
-
-	if numModifiedProperties > 0 {
-		if jsonbArgument, err := pgsql.ValueToJSONB(modifiedProperties); err != nil {
-			return err
-		} else {
-			arguments = append(arguments, jsonbArgument)
-		}
-
-		if numDeletedProperties > 0 {
-			if textArrayArgument, err := pgsql.StringSliceToTextArray(deletedProperties); err != nil {
-				return err
-			} else {
-				arguments = append(arguments, textArrayArgument)
-			}
-
-			statement = edgePropertySetAndDeleteStatement
-		} else {
-			statement = edgePropertySetOnlyStatement
-		}
-	} else if numDeletedProperties > 0 {
-		if textArrayArgument, err := pgsql.StringSliceToTextArray(deletedProperties); err != nil {
-			return err
-		} else {
-			arguments = append(arguments, textArrayArgument)
-		}
-
-		statement = edgePropertyDeleteOnlyStatement
-	}
-
-	_, err := s.driver().Exec(s.ctx, statement, append(arguments, relationship.ID)...)
-	return err
+	return UpdateRelationshipProperties(s.ctx, s.driver().Exec, relationship)
 }
 
-// Relationships creates a relationship query scoped to the transaction's current graph target.
+// Relationships creates a lazy relationship builder retaining this transaction's execution.
 func (s *transaction) Relationships() graph.RelationshipQuery {
 	return &relationshipQuery{
 		liveQuery: newLiveQuery(s.ctx, s, s.targetGraphID),
@@ -417,17 +319,8 @@ func (s *transaction) Query(query string, parameters map[string]any) (result gra
 		return graph.NewErrorResult(fmt.Errorf("close the active compact-search result before executing another query"))
 	}
 
-	if cypherMayMutate(query) {
-		s.invalidateTopologyRouteDecisions()
-	}
-	profile := SQLGenerationProfile{QueryClass: sqlGenerationQueryClass(query)}
-	if profile.QueryClass == "shortest_path" {
-		if provider, ok := s.schemaManager.translationCacheProvider.(StableSnapshotTraversalWorkspaceProvider); ok {
-			if err := provider.EnsureStableSnapshotTraversalWorkspaces(s.ctx, s.conn); err != nil {
-				s.recordSQLGenerationProfile(profile)
-				return graph.NewErrorResult(err)
-			}
-		}
+	profile := SQLGenerationProfile{
+		QueryClass: sqlGenerationQueryClass(query),
 	}
 	parseStarted := time.Now()
 	parsedQuery, _, err := s.schemaManager.parseCache.Parse(query)
@@ -435,6 +328,9 @@ func (s *transaction) Query(query string, parameters map[string]any) (result gra
 	if err != nil {
 		s.recordSQLGenerationProfile(profile)
 		return graph.NewErrorResult(err)
+	}
+	if QueryMutates(parsedQuery) {
+		s.invalidateTopologyRouteDecisions()
 	}
 	// A query-owned snapshot must not independently authorize experimental
 	// policies that the caller's original isolation did not permit.
@@ -469,10 +365,20 @@ func (s *transaction) Query(query string, parameters map[string]any) (result gra
 		s.recordSQLGenerationProfile(profile)
 		return graph.NewErrorResult(err)
 	}
+
 	policyStarted := time.Now()
-	if hasMultipartWrites(parsedQuery) {
+	if profile.QueryClass == sqlGenerationClassShortestPath && queryHasShortestPath(parsedQuery) {
+		if provider, ok := s.schemaManager.translationCacheProvider.(StableSnapshotTraversalWorkspaceProvider); ok {
+			if err := provider.EnsureStableSnapshotTraversalWorkspaces(s.ctx, s.conn); err != nil {
+				s.recordSQLGenerationProfile(profile)
+				return graph.NewErrorResult(err)
+			}
+		}
+	}
+	if QueryNeedsStages(parsedQuery) {
 		return s.queryMultipart(parsedQuery, parameters, graphTarget.ID, profile)
 	}
+
 	shape := TraversalShape{}
 	if s.schemaManager.shouldClassifyTraversal() {
 		shape, _ = s.schemaManager.classifyTraversalShape(query, parsedQuery)
@@ -539,8 +445,10 @@ func (s *transaction) Query(query string, parameters map[string]any) (result gra
 			if err != nil {
 				return "", nil, err
 			}
+
 			return formatted, translated.Parameters, nil
 		}
+
 		return s.translationCache.TranslateWithPolicy(query, graphTarget.ID, parameters, identity, builder)
 	}
 	if topologyCandidate {
@@ -551,12 +459,14 @@ func (s *transaction) Query(query string, parameters map[string]any) (result gra
 			s.recordSQLGenerationProfile(profile)
 			return graph.NewErrorResult(candidateErr)
 		}
+
 		fallbackSQL, fallbackParameters, fallbackErr := translateCached(TraversalPolicy{}, policyIdentity+"-fallback")
 		profile.Cache = time.Since(cacheStarted)
 		if fallbackErr != nil {
 			s.recordSQLGenerationProfile(profile)
 			return graph.NewErrorResult(fallbackErr)
 		}
+
 		dispatchStarted := time.Now()
 		result := s.RawSuffixReverseRetry(candidateSQL, fallbackSQL, candidateParameters, fallbackParameters, SuffixReverseRetryLimits{
 			OutputRows:  policy.compiledManifest.Caps["output_row_limit"],
@@ -566,6 +476,7 @@ func (s *transaction) Query(query string, parameters map[string]any) (result gra
 		s.recordSQLGenerationProfile(profile)
 		return result
 	}
+
 	buildCurrentTranslation := buildTranslation(policy)
 
 	var sqlQuery string
@@ -578,6 +489,7 @@ func (s *transaction) Query(query string, parameters map[string]any) (result gra
 			s.recordSQLGenerationProfile(profile)
 			return graph.NewErrorResult(translateErr)
 		}
+
 		sqlQuery, translatedParameters = translatedSQL, translated.Parameters
 	} else {
 		var translateErr error
@@ -603,12 +515,20 @@ func (s *transaction) recordSQLGenerationProfile(profile SQLGenerationProfile) {
 	}
 }
 
+const (
+	// sqlGenerationClassShortestPath identifies shortest-path profile timings.
+	sqlGenerationClassShortestPath = "shortest_path"
+
+	// sqlGenerationClassOther identifies profile timings outside the shortest-path class.
+	sqlGenerationClassOther = "other"
+)
+
 // sqlGenerationQueryClass groups a query for low-cardinality generation timing telemetry.
 func sqlGenerationQueryClass(query string) string {
 	if strings.Contains(strings.ToLower(query), "shortestpath") {
-		return "shortest_path"
+		return sqlGenerationClassShortestPath
 	}
-	return "other"
+	return sqlGenerationClassOther
 }
 
 // cypherMayMutate conservatively detects mutation clauses that invalidate route observations.
@@ -628,6 +548,7 @@ func (s *transaction) Raw(query string, parameters map[string]any) graph.Result 
 	if err := s.serviceKinds(); err != nil {
 		return graph.NewErrorResult(err)
 	}
+
 	return s.raw(query, parameters)
 }
 
@@ -637,11 +558,7 @@ func (s *transaction) raw(query string, parameters map[string]any) graph.Result 
 	if rows, err := s.query(query, parameters); err != nil {
 		return graph.NewErrorResult(err)
 	} else {
-		return &queryResult{
-			ctx:        s.ctx,
-			rows:       rows,
-			kindMapper: s.kindMapper,
-		}
+		return NewResult(s.ctx, rows, s.kindMapper)
 	}
 }
 
@@ -652,18 +569,36 @@ func (s *transaction) Commit() error {
 	}
 
 	s.invalidateTopologyRouteDecisions()
+	if s.commitCalled {
+		return s.commitErr
+	}
 	if s.stagedError != nil {
 		return s.stagedError
 	}
 	if s.tx != nil {
-		if err := s.tx.Commit(s.ctx); err != nil {
-			return err
-		}
-		s.kindMapper.publish()
-		return nil
+		s.commitCalled = true
+		s.commitErr = s.tx.Commit(s.ctx)
+		s.completeKindMetadata(classifySQLCommit(s.commitErr))
+		return s.commitErr
 	}
 
 	return nil
+}
+
+// setSQLTransaction attaches an already-begun SQL unit and gives its metadata a fresh completion owner.
+func (s *transaction) setSQLTransaction(tx pgx.Tx) {
+	s.tx = tx
+	s.kindMetadataCompleted = false
+	s.commitCalled, s.commitErr = false, nil
+}
+
+// completeKindMetadata applies one actual SQL receipt per ordinary SQL unit.
+// Batch begin paths reset ownership before their next SQL transaction starts.
+func (s *transaction) completeKindMetadata(outcome CommitOutcome) {
+	if !s.kindMetadataCompleted {
+		s.kindMetadataCompleted = true
+		s.kindMapper.completeSQL(outcome)
+	}
 }
 
 func (s *transaction) effectiveKindMapper() KindMapper {
@@ -673,10 +608,42 @@ func (s *transaction) effectiveKindMapper() KindMapper {
 	return s.schemaManager
 }
 
+// queryHasShortestPath checks for actual path patterns before initializing traversal workspaces.
+func queryHasShortestPath(parsed *cypher.RegularQuery) bool {
+	if parsed == nil || parsed.SingleQuery == nil {
+		return false
+	}
+	has := func(clauses []*cypher.ReadingClause) bool {
+		for _, clause := range clauses {
+			if clause != nil && clause.Match != nil {
+				for _, pattern := range clause.Match.Pattern {
+					if pattern != nil && (pattern.ShortestPathPattern || pattern.AllShortestPathsPattern) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	if part := parsed.SingleQuery.SinglePartQuery; part != nil && has(part.ReadingClauses) {
+		return true
+	}
+	if multipart := parsed.SingleQuery.MultiPartQuery; multipart != nil {
+		for _, part := range multipart.Parts {
+			if part != nil && has(part.ReadingClauses) {
+				return true
+			}
+		}
+		return multipart.SinglePartQuery != nil && has(multipart.SinglePartQuery.ReadingClauses)
+	}
+	return false
+}
+
+// queryHasOpenTraversal inspects relationship ranges omitted by the semantic walker.
 func queryHasOpenTraversal(query *cypher.RegularQuery) bool {
 	open := false
 	_ = walk.Cypher(query, walk.NewSimpleVisitor(func(node cypher.SyntaxNode, handler walk.VisitorHandler) {
-		if bounds, ok := node.(*cypher.PatternRange); ok && bounds.EndIndex == nil {
+		if pattern, ok := node.(*cypher.RelationshipPattern); ok && pattern.Range != nil && pattern.Range.EndIndex == nil {
 			open = true
 			handler.SetDone()
 		}
@@ -684,24 +651,7 @@ func queryHasOpenTraversal(query *cypher.RegularQuery) bool {
 	return open
 }
 
-// beginTraversalBudget resets query-wide admission for builder traversals with an open maximum.
-func (s *transaction) beginTraversalBudget(query *cypher.RegularQuery) error {
-	return s.beginTraversalBudgetForQuery(query, false)
-}
-
 // beginTraversalBudgetForQuery also resets counters for finite compact searches.
-func (s *transaction) beginTraversalBudgetForQuery(query *cypher.RegularQuery, budgetedCompact bool) error {
-	if !budgetedCompact && !queryHasOpenTraversal(query) {
-		return nil
-	}
-	const (
-		// setTraversalBudgetTokenSQL gives every logical query its own cumulative admission scope.
-		setTraversalBudgetTokenSQL = "select set_config('dawgs.traversal_token', $1, true)"
-
-		// traversalBudgetTokenFormat separates transaction identity from the query's nanosecond nonce.
-		traversalBudgetTokenFormat = "%p/%d"
-	)
-
-	_, err := s.driver().Exec(s.ctx, setTraversalBudgetTokenSQL, fmt.Sprintf(traversalBudgetTokenFormat, s, time.Now().UnixNano()))
-	return err
+func (s *transaction) beginTraversalBudgetForQuery(syntax *cypher.RegularQuery, budgetedCompact bool) error {
+	return prepareTraversalBudget(s.ctx, s.driver().Exec, syntax, budgetedCompact)
 }

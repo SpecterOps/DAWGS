@@ -249,8 +249,13 @@ make perf_confirm \
 The report emits paired relative and absolute p50/p95 intervals. It classifies
 fresh p95 evidence as confirmed, cleared/non-inferior, inconclusive, or a
 fingerprint mismatch using a minimum 5%/0.10 ms noise floor. Comparing two
-captures of the same executable produces a `block_reload_aa` report; alternate
-arm order across independently reloaded rounds.
+captures of the same executable, SQL fingerprints, and runtime treatment
+produces a `block_reload_aa` report; alternate arm order across independently
+reloaded rounds. Runtime-pool and historical cache flags identify different
+treatments when the binary and translated SQL match. Confirmation requires
+exact case selectors, host A/A evidence, 10-20 matched rounds, at least 20
+warmups, and at least 50 timed samples per arm and round. Optional planning
+and buffer annotations are excluded from structural plan fingerprints.
 
 ## Concurrency and PostgreSQL references
 
@@ -1576,6 +1581,20 @@ discovery decision. Five target cases were strong and receipt-complete, while
 the cycle control missed its bounds on point estimates. Clean-source validation
 stopped the workflow before either report or freeze creation, so only a fresh
 clean recapture can make the authoritative discovery decision.
+
+### PostgreSQL runtime-pool arm
+
+`-postgres-runtime-pool` uses the production PostgreSQL pool constructor with its
+default translation caches and pins the physical pool to `-pool-size`. It
+exercises the driver's Cypher entry point with managed fixtures. Run it without
+forced selectors, reference captures, or concurrency side measurements.
+Plan capture and raw SQL replays use a repeatable-read transaction when the
+compiler selects budgeted compact all-shortest search.
+
+Every round in an appended series or confirmation artifact must use the same
+treatment options, including selector values passed as `-flag value` or
+`-flag=value`. Confirmation reports also distinguish the retired
+`-postgres-topology-cache` flag in previously captured artifacts.
 
 ### Existing canonical SP-I1 qualification result
 

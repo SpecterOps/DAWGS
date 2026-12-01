@@ -19,8 +19,12 @@ package main
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/opengraph"
 	"github.com/stretchr/testify/require"
@@ -191,6 +195,264 @@ func TestObserveCypherReturnsZeroValueOnResultError(t *testing.T) {
 
 	require.ErrorContains(t, err, "unexpected query")
 	require.Equal(t, StateQueryResult{}, observation)
+}
+
+// TestPostgresRuntimeReadMeasurements retains Cypher execution, the complete
+// ID bag, sample boundaries, and SQL plan evidence with the cache arm removed.
+func TestPostgresRuntimeReadMeasurements(t *testing.T) {
+	const (
+		cypher     = "MATCH (n) RETURN id(n)"
+		warmups    = 1
+		iterations = 2
+	)
+	var (
+		rows     = [][]any{{int64(2)}, {int64(1)}, {int64(1)}}
+		ids      = opengraph.IDMap{"first": 1, "second": 2}
+		expected = ExpectedResult{
+			ResultKind: "id_rows",
+			RowCount:   int64Pointer(3),
+			IDRows:     [][]string{{"first"}, {"second"}, {"first"}},
+		}
+	)
+	for _, scenario := range []struct {
+		// name identifies the measurement or observation boundary covered.
+		name string
+		// readIsolation controls transaction options for timing and plan replay.
+		readIsolation pgx.TxIsoLevel
+		// postflight overrides the last observation to simulate data drift.
+		postflight [][]any
+		// explainError injects a plan failure after all timing transactions.
+		explainError error
+		// wantError is the reported error for an invalid measurement.
+		wantError string
+	}{
+		{
+			name: "default SQL",
+		},
+		{
+			name:          "stable snapshot",
+			readIsolation: pgx.RepeatableRead,
+		},
+		{
+			name:       "changed cardinality",
+			postflight: rows[:2],
+			wantError:  "postflight row count changed",
+		},
+		{
+			name:       "changed duplicate bag",
+			postflight: [][]any{{int64(2)}, {int64(2)}, {int64(1)}},
+			wantError:  "postflight result changed",
+		},
+		{
+			name:         "plan failure",
+			explainError: errors.New("plan unavailable"),
+			wantError:    "plan unavailable",
+		},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var cypherCalls, planCalls int
+			database := &runtimeReadTestDatabase{
+				checkOptions: func(config pg.Config) {
+					require.Equal(t, scenario.readIsolation, config.Options.IsoLevel)
+				},
+				dispatch: func(raw bool, statement string) graph.Result {
+					if raw {
+						require.True(t, strings.HasPrefix(statement, "EXPLAIN "), "plan reads must use SQL")
+						planCalls++
+						if scenario.explainError != nil {
+							return graph.NewErrorResult(scenario.explainError)
+						}
+						return (&referenceTransactionOptionTestTransaction{}).Raw(statement, nil)
+					}
+
+					require.Equal(t, cypher, statement)
+					cypherCalls++
+					if cypherCalls == 1+warmups+1+iterations+1 && scenario.postflight != nil {
+						return &scaleWriteTestResult{
+							rows: scenario.postflight,
+						}
+					}
+					return &scaleWriteTestResult{
+						rows: rows,
+					}
+				},
+			}
+			driver := pg.NewDriver(0, nil)
+			t.Cleanup(driver.SchemaManager.Close)
+			runner := &postgresSQLRunner{
+				db:             database,
+				pgDriver:       driver,
+				poolSize:       2,
+				repeatableRead: scenario.readIsolation == pgx.RepeatableRead,
+			}
+			record := runner.runCase(t.Context(), warmups, iterations, ScaleCase{
+				Name:     "native-read",
+				Cypher:   cypher,
+				Expected: expected,
+			}, ids)
+
+			require.Equal(t, 1+warmups+1+iterations+1, cypherCalls, "cold, warmup, preflight, samples, and postflight")
+			require.NotNil(t, record.ParseCache)
+			if scenario.wantError != "" {
+				require.Equal(t, StatusError, record.Status)
+				require.Contains(t, record.Error, scenario.wantError)
+				require.Empty(t, record.SQLFingerprint)
+				return
+			}
+
+			require.Equal(t, StatusOK, record.Status, record.Error)
+			require.Equal(t, 2, planCalls)
+			require.Equal(t, []string{`["first"]`, `["first"]`, `["second"]`}, record.ObservedRows)
+			require.EqualValues(t, 3, record.RowCount)
+			require.Equal(t, warmups, record.Stats.WarmupIterations)
+			require.Equal(t, iterations, record.Stats.Iterations)
+			require.Len(t, record.Stats.Samples, iterations+1)
+			require.Equal(t, "cold", record.Stats.Samples[0].Classification)
+			require.NotEmpty(t, record.SQLFingerprint)
+			require.NotEmpty(t, record.PostgresPlanJSON)
+		})
+	}
+}
+
+// runtimeReadTestDatabase exposes only the production runner's read surface.
+type runtimeReadTestDatabase struct {
+	// Database supplies the unused graph database methods.
+	graph.Database
+
+	// checkOptions verifies the options applied to each timed or plan read.
+	checkOptions func(pg.Config)
+	// dispatch supplies Cypher measurement rows or raw SQL plan rows.
+	dispatch func(raw bool, statement string) graph.Result
+}
+
+// ReadTransaction applies the actual driver options before running the read delegate.
+func (s *runtimeReadTestDatabase) ReadTransaction(_ context.Context, delegate graph.TransactionDelegate, options ...graph.TransactionOption) error {
+	var (
+		config   pg.Config
+		settings = graph.TransactionConfig{
+			DriverConfig: &config,
+		}
+	)
+	for _, option := range options {
+		option(&settings)
+	}
+	s.checkOptions(config)
+	return delegate(&runtimeReadTestTransaction{
+		dispatch: s.dispatch,
+	})
+}
+
+// runtimeReadTestTransaction distinguishes Cypher and raw SQL dispatch.
+type runtimeReadTestTransaction struct {
+	// Transaction supplies the unused graph transaction methods.
+	graph.Transaction
+
+	// dispatch records the actual graph transaction entry point.
+	dispatch func(raw bool, statement string) graph.Result
+}
+
+// Query supplies the rows measured through the normal graph driver.
+func (s *runtimeReadTestTransaction) Query(source string, _ map[string]any) graph.Result {
+	return s.dispatch(false, source)
+}
+
+// Raw supplies the separate plan replay observations.
+func (s *runtimeReadTestTransaction) Raw(statement string, _ map[string]any) graph.Result {
+	return s.dispatch(true, statement)
+}
+
+// TestPostgresReadMeasurementAttestation keeps receipt stabilization excluded
+// from timing and completes an armed receipt even when its read is canceled.
+func TestPostgresReadMeasurementAttestation(t *testing.T) {
+	const (
+		sql        = "select 1"
+		iterations = 2
+	)
+	for _, cancelTimedRead := range []bool{false, true} {
+		t.Run(strconv.FormatBool(cancelTimedRead), func(t *testing.T) {
+			var (
+				ctx, cancel = context.WithCancel(t.Context())
+				reads       int
+			)
+			defer cancel()
+			attestor := &runtimeReadTestAttestor{
+				t: t,
+			}
+			database := &runtimeReadTestDatabase{
+				checkOptions: func(pg.Config) {},
+				dispatch: func(raw bool, statement string) graph.Result {
+					require.True(t, raw)
+					require.Equal(t, sql, statement)
+					reads++
+					if cancelTimedRead && reads == 3 {
+						cancel()
+						return graph.NewErrorResult(ctx.Err())
+					}
+					return &scaleWriteTestResult{
+						rows: [][]any{{int64(1)}},
+					}
+				},
+			}
+			count, rows, stats, err := measureRawSQLWithWarmupsAndAttestation(ctx, database, sql, nil,
+				ExpectedResult{
+					ScalarInt: int64Pointer(1),
+				}, nil, 0, iterations, attestor)
+
+			if cancelTimedRead {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Zero(t, count)
+				require.Empty(t, rows)
+				require.Empty(t, stats.Samples)
+				require.Equal(t, []int{0, 1}, attestor.completed, "completion runs after the canceled read")
+			} else {
+				require.NoError(t, err)
+				require.EqualValues(t, 1, count)
+				require.Equal(t, []string{"[1]"}, rows)
+				require.NotNil(t, stats.ReceiptStabilization)
+				require.Equal(t, "0", stats.ReceiptStabilization.InvocationID)
+				require.Len(t, stats.Samples, iterations+1)
+				require.Empty(t, stats.Samples[0].RuntimeAttestation, "cold read has no timed receipt")
+				for i, sample := range stats.Samples[1:] {
+					require.Equal(t, strconv.Itoa(i+1), sample.RuntimeInvocationID)
+					require.Equal(t, "timed_invocation", sample.RuntimeAttestation)
+					require.Len(t, sample.RuntimeReceiptEvents, 1)
+				}
+				require.Equal(t, []int{0, 1, 2}, attestor.completed)
+			}
+			require.Equal(t, attestor.armed, attestor.completed)
+		})
+	}
+}
+
+// runtimeReadTestAttestor observes whether measurement balances every receipt.
+type runtimeReadTestAttestor struct {
+	// t reports failures if receipt cleanup inherits a canceled context.
+	t *testing.T
+	// armed lists receipt invocations started by measurement.
+	armed []int
+	// completed lists receipt invocations read after each result closes.
+	completed []int
+}
+
+// Begin records the receipt that the next read can publish.
+func (s *runtimeReadTestAttestor) Begin(_ context.Context, invocation int) error {
+	s.armed = append(s.armed, invocation)
+	return nil
+}
+
+// Complete returns distinct evidence for each cold-excluded or timed invocation.
+func (s *runtimeReadTestAttestor) Complete(ctx context.Context, invocation int) (timedReadAttestation, error) {
+	require.NoError(s.t, ctx.Err())
+	s.completed = append(s.completed, invocation)
+
+	id := strconv.Itoa(invocation)
+	return timedReadAttestation{
+		InvocationID: id,
+		Events: []RuntimeReceiptEvent{{
+			InvocationID: id,
+			Ordinal:      1,
+		}},
+	}, nil
 }
 
 // TestMeasureWriteCypherRollsBackWarmupAndEveryIteration verifies matched/affected/post-state measurements, cold-versus-warm classification, and rollback after every sampled mutation.

@@ -88,10 +88,10 @@ func (s *ExpansionBuilder) buildInlineGuardedShortestDistanceRoot(runtimeIdentit
 	var edgeScope pgsql.Expression = pgsql.NewBinaryExpression(
 		pgsql.CompoundIdentifier{edge, pgsql.ColumnGraphID}, pgsql.OperatorEquals, pgsql.NewLiteral(s.graphID, pgsql.Int4),
 	)
-	if len(expansionModel.RelationshipKindIDs) > 0 {
+	if kinds := expansionModel.shortestPathKindIDs(); len(kinds) > 0 {
 		edgeScope = pgsql.OptionalAnd(edgeScope, pgsql.NewBinaryExpression(
 			pgsql.CompoundIdentifier{edge, pgsql.ColumnKindID}, pgsql.OperatorEquals,
-			pgsql.NewAnyExpressionHinted(pgsql.NewLiteral(append([]int16(nil), expansionModel.RelationshipKindIDs...), pgsql.Int2Array)),
+			pgsql.NewAnyExpressionHinted(pgsql.NewLiteral(append([]int16(nil), kinds...), pgsql.Int2Array)),
 		))
 	}
 	var direct pgsql.CommonTableExpression
@@ -355,25 +355,29 @@ func (s *ExpansionBuilder) buildInlineGuardedShortestDistanceRoot(runtimeIdentit
 	}
 
 	fallbackProjection := aspI1CanonicalProjection(pgsql.FunctionShortestPathCompact)
-	fallbackQuery := pgsql.Query{Body: pgsql.Select{
-		Projection: fallbackProjection,
-		From: []pgsql.FromClause{
-			tableFrom(validatedEndpoints),
-			{Source: pgsql.FunctionCall{
-				Function: pgsql.FunctionShortestPathCompact,
-				Parameters: []pgsql.Expression{
-					pgsql.NewLiteral(s.graphID, pgsql.Int4),
-					pgsql.CompoundIdentifier{validatedEndpoints, expansionRootID},
-					pgsql.CompoundIdentifier{validatedEndpoints, expansionTerminalID},
-					pgsql.NewLiteral(int64(1), pgsql.Int4),
-					pgsql.NewLiteral(expansionModel.Options.MaxDepth.Value, pgsql.Int4),
-					pgsql.NewLiteral(append([]int16(nil), expansionModel.RelationshipKindIDs...), pgsql.Int2Array),
-					pgsql.NewLiteral(s.traversalStep.Direction == graph.DirectionInbound, pgsql.Boolean),
-					pgsql.NewLiteral(expansionModel.ShortestPathStateLimit, pgsql.Int8),
+	fallbackQuery := pgsql.Query{
+		Body: pgsql.Select{
+			Projection: fallbackProjection,
+			From: []pgsql.FromClause{
+				tableFrom(validatedEndpoints),
+				{
+					Source: pgsql.FunctionCall{
+						Function: pgsql.FunctionShortestPathCompact,
+						Parameters: []pgsql.Expression{
+							pgsql.NewLiteral(s.graphID, pgsql.Int4),
+							pgsql.CompoundIdentifier{validatedEndpoints, expansionRootID},
+							pgsql.CompoundIdentifier{validatedEndpoints, expansionTerminalID},
+							pgsql.NewLiteral(int64(1), pgsql.Int4),
+							pgsql.NewLiteral(expansionModel.Options.MaxDepth.Value, pgsql.Int4),
+							pgsql.NewLiteral(append([]int16(nil), expansionModel.shortestPathKindIDs()...), pgsql.Int2Array),
+							pgsql.NewLiteral(s.traversalStep.Direction == graph.DirectionInbound, pgsql.Boolean),
+							pgsql.NewLiteral(expansionModel.ShortestPathStateLimit, pgsql.Int8),
+						},
+					},
 				},
-			}},
+			},
 		},
-	}}
+	}
 	fallbackBody, err := gateQueryBehindMarker(spI2FallbackMarker, spI2FallbackBody, fallbackQuery, fallbackProjection)
 	if err != nil {
 		return pgsql.Query{}, err

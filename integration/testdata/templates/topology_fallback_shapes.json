@@ -1,0 +1,168 @@
+{
+  "node_kinds": [
+    "FallbackCreated"
+  ],
+  "families": [
+    {
+      "name": "Topology SQL fallback compatibility",
+      "template": "{{query}}",
+      "fixture": {
+        "nodes": [
+          {
+            "id": "a",
+            "kinds": [
+              "FallbackNode"
+            ],
+            "properties": {
+              "tag": "a"
+            }
+          },
+          {
+            "id": "b",
+            "kinds": [
+              "FallbackNode"
+            ],
+            "properties": {
+              "tag": "b"
+            }
+          },
+          {
+            "id": "c",
+            "kinds": [
+              "FallbackNode"
+            ],
+            "properties": {
+              "tag": "c"
+            }
+          }
+        ],
+        "edges": [
+          {
+            "start_id": "a",
+            "end_id": "b",
+            "kind": "FallbackLink"
+          },
+          {
+            "start_id": "b",
+            "end_id": "c",
+            "kind": "FallbackLink"
+          },
+          {
+            "start_id": "a",
+            "end_id": "c",
+            "kind": "FallbackOtherLink"
+          }
+        ]
+      },
+      "variants": [
+        {
+          "name": "bound inbound unknown kinds stay empty",
+          "vars": {
+            "query": "MATCH p=shortestPath((s)<-[:DAWGSMissingFallbackLink*1..4]-(t)) WHERE id(s)=$start_id AND id(t)=$end_id RETURN length(p)"
+          },
+          "node_params": {
+            "start_id": "c",
+            "end_id": "a"
+          },
+          "assert": {
+            "row_count": 0
+          }
+        },
+        {
+          "name": "bound inbound known alternative retains filtering",
+          "vars": {
+            "query": "MATCH p=shortestPath((s)<-[:FallbackLink|DAWGSMissingFallbackLink*1..4]-(t)) WHERE id(s)=$start_id AND id(t)=$end_id RETURN length(p)"
+          },
+          "node_params": {
+            "start_id": "c",
+            "end_id": "a"
+          },
+          "assert": {
+            "ordered_scalar_values": [
+              2
+            ]
+          }
+        },
+        {
+          "name": "return parameter pagination",
+          "vars": {
+            "query": "MATCH (n:FallbackNode) RETURN n.tag ORDER BY n.tag SKIP $page_skip LIMIT $page_limit"
+          },
+          "params": {
+            "page_skip": {
+              "$type": "integer",
+              "value": "1"
+            },
+            "page_limit": {
+              "$type": "integer",
+              "value": "1"
+            }
+          },
+          "assert": {
+            "ordered_scalar_values": [
+              "b"
+            ]
+          }
+        },
+        {
+          "name": "with parameter pagination selects mutation rows",
+          "vars": {
+            "query": "MATCH (n:FallbackNode) WITH n ORDER BY n.tag SKIP $page_skip LIMIT $page_limit SET n.chosen=true RETURN n.tag"
+          },
+          "params": {
+            "page_skip": {
+              "$type": "integer",
+              "value": "1"
+            },
+            "page_limit": {
+              "$type": "integer",
+              "value": "1"
+            }
+          },
+          "assert": {
+            "ordered_scalar_values": [
+              "b"
+            ]
+          },
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:FallbackNode) WHERE n.chosen=true RETURN n.tag",
+              "assert": {
+                "ordered_scalar_values": [
+                  "b"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "with parameter pagination selects create rows",
+          "vars": {
+            "query": "MATCH (n:FallbackNode) WITH n ORDER BY n.tag SKIP $page_skip LIMIT $page_limit CREATE (:FallbackCreated {tag:n.tag})"
+          },
+          "params": {
+            "page_skip": {
+              "$type": "integer",
+              "value": "1"
+            },
+            "page_limit": {
+              "$type": "integer",
+              "value": "1"
+            }
+          },
+          "assert": "no_error",
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:FallbackCreated) RETURN n.tag",
+              "assert": {
+                "ordered_scalar_values": [
+                  "b"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

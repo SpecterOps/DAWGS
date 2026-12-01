@@ -229,6 +229,17 @@ func (s *cypherParseCache) Parse(input string) (*cypher.RegularQuery, bool, erro
 	return parsed, false, nil
 }
 
+// ParseQuery returns owned syntax from the same parse cache used by ordinary
+// PostgreSQL queries. Callers may inspect or route the returned AST without
+// mutating retained syntax. It performs no metadata I/O or SQL compilation.
+func (s *SchemaManager) ParseQuery(source string) (*cypher.RegularQuery, error) {
+	if parsed, _, err := s.parseCache.Parse(source); err != nil {
+		return nil, err
+	} else {
+		return cypher.Copy(parsed), nil
+	}
+}
+
 // parseCypher parses query in a fresh frontend context for cache misses and bypasses.
 func parseCypher(query string) (*cypher.RegularQuery, error) {
 	return frontend.ParseCypher(frontend.NewContext(), query)

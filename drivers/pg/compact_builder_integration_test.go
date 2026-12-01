@@ -23,8 +23,14 @@ type compactBuilderEndpointPair struct {
 	target *graph.Node
 }
 
+// compactBuilderQueries is the typed builder surface shared by transactions and batches.
+type compactBuilderQueries interface {
+	Nodes() graph.NodeQuery
+	Relationships() graph.RelationshipQuery
+}
+
 // compactBuilderEndpoints resolves both anchors through the normal node-builder API.
-func compactBuilderEndpoints(tx graph.Transaction) (compactBuilderEndpointPair, error) {
+func compactBuilderEndpoints(tx compactBuilderQueries) (compactBuilderEndpointPair, error) {
 	if source, err := tx.Nodes().Filter(query.Equals(query.NodeProperty("name"), "source")).First(); err != nil {
 		return compactBuilderEndpointPair{}, err
 	} else if target, err := tx.Nodes().Filter(query.Equals(query.NodeProperty("objectid"), "target")).First(); err != nil {
@@ -38,7 +44,7 @@ func compactBuilderEndpoints(tx graph.Transaction) (compactBuilderEndpointPair, 
 }
 
 // compactBuilderFetch runs the node-lookup and relationship-builder sequence used by Pathfinding.
-func compactBuilderFetch(tx graph.Transaction, kinds graph.Kinds, delegate func(graph.Cursor[graph.Path]) error) error {
+func compactBuilderFetch(tx compactBuilderQueries, kinds graph.Kinds, delegate func(graph.Cursor[graph.Path]) error) error {
 	endpoints, err := compactBuilderEndpoints(tx)
 	if err != nil {
 		return err
@@ -50,6 +56,33 @@ func compactBuilderFetch(tx graph.Transaction, kinds graph.Kinds, delegate func(
 	}
 
 	return tx.Relationships().Filter(query.And(criteria...)).FetchAllShortestPaths(delegate)
+}
+
+// TestNativeBatchCompactShortestPaths verifies the ordinary batch entry point
+// selects the compact cursor and releases its snapshot after iteration.
+func TestNativeBatchCompactShortestPaths(t *testing.T) {
+	setOptimizedTranslationForTest(t, true)
+	driver := setupCompactBuilderDriver(t, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	require.NoError(t, driver.BatchOperation(ctx, func(operation graph.Batch) error {
+		owner := operation.(*batch).innerTransaction
+		err := compactBuilderFetch(operation, graph.Kinds{graph.StringKind("CompactSearchStep")}, func(cursor graph.Cursor[graph.Path]) error {
+			require.IsType(t, &compactPathCursor{}, cursor)
+			require.NotNil(t, owner.compactSearch)
+			count := 0
+			for path := range cursor.Chan() {
+				require.Len(t, path.Edges, 2)
+				count++
+			}
+			require.Equal(t, 2, count)
+			return cursor.Error()
+		})
+		require.Nil(t, owner.compactSearch)
+		require.Nil(t, owner.tx)
+		return err
+	}))
 }
 
 // setupCompactBuilderDriver adds a wrong-kind shortcut so losing a KindIn filter changes the shortest paths.

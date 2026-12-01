@@ -1,0 +1,650 @@
+{
+  "node_kinds": [
+    "ParameterNamespaceCopy"
+  ],
+  "families": [
+    {
+      "name": "graph variables and parameters have separate namespaces",
+      "template": "MATCH ({{variable}}:ParameterNamespaceNode {key:${{parameter}}}) {{action}}",
+      "fixture": {
+        "nodes": [
+          {
+            "id": "chosen",
+            "kinds": [
+              "ParameterNamespaceNode"
+            ],
+            "properties": {
+              "key": "chosen",
+              "selected": false
+            }
+          },
+          {
+            "id": "other",
+            "kinds": [
+              "ParameterNamespaceNode"
+            ],
+            "properties": {
+              "key": "other",
+              "selected": false
+            }
+          }
+        ]
+      },
+      "variants": [
+        {
+          "name": "n variable and parameter read independent namespaces",
+          "vars": {
+            "variable": "n",
+            "parameter": "n",
+            "action": "RETURN n"
+          },
+          "params": {
+            "n": "chosen"
+          },
+          "assert": {
+            "node_ids": [
+              "chosen"
+            ]
+          },
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceNode) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": false
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "n variable and parameter select only the intended mutation",
+          "vars": {
+            "variable": "n",
+            "parameter": "n",
+            "action": "SET n.selected=true RETURN n"
+          },
+          "params": {
+            "n": "chosen"
+          },
+          "assert": {
+            "node_ids": [
+              "chosen"
+            ]
+          },
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceNode) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": true
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "pi0 variable and parameter read independent namespaces",
+          "vars": {
+            "variable": "pi0",
+            "parameter": "pi0",
+            "action": "RETURN pi0"
+          },
+          "params": {
+            "pi0": "chosen"
+          },
+          "assert": {
+            "node_ids": [
+              "chosen"
+            ]
+          },
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceNode) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": false
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "pi0 variable and parameter select only the intended mutation",
+          "vars": {
+            "variable": "pi0",
+            "parameter": "pi0",
+            "action": "SET pi0.selected=true RETURN pi0"
+          },
+          "params": {
+            "pi0": "chosen"
+          },
+          "assert": {
+            "node_ids": [
+              "chosen"
+            ]
+          },
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceNode) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": true
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "colliding variable mutation without return",
+          "vars": {
+            "variable": "n",
+            "parameter": "n",
+            "action": "SET n.selected=true"
+          },
+          "params": {
+            "n": "chosen"
+          },
+          "assert": "no_error",
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceNode) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": true
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "colliding variable creates only the selected copy",
+          "vars": {
+            "variable": "n",
+            "parameter": "n",
+            "action": "CREATE (created:ParameterNamespaceCopy {key:n.key})"
+          },
+          "params": {
+            "n": "chosen"
+          },
+          "assert": "no_error",
+          "post_assertions": [
+            {
+              "cypher": "MATCH (created:ParameterNamespaceCopy {key:'chosen'}) RETURN count(created)",
+              "assert": {
+                "exact_int": 1
+              }
+            },
+            {
+              "cypher": "MATCH (created:ParameterNamespaceCopy {key:'other'}) RETURN count(created)",
+              "assert": {
+                "exact_int": 0
+              }
+            },
+            {
+              "cypher": "MATCH (n:ParameterNamespaceNode) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": false
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "parameters survive a same-name WITH alias and a later MATCH",
+      "template": "MATCH (n:ParameterNamespaceNode {key:$selected}) WITH n AS selected MATCH (other:ParameterNamespaceNode {key:$selected}) {{action}}",
+      "fixture": {
+        "nodes": [
+          {
+            "id": "chosen",
+            "kinds": [
+              "ParameterNamespaceNode"
+            ],
+            "properties": {
+              "key": "chosen",
+              "selected": false
+            }
+          },
+          {
+            "id": "other",
+            "kinds": [
+              "ParameterNamespaceNode"
+            ],
+            "properties": {
+              "key": "other",
+              "selected": false
+            }
+          }
+        ]
+      },
+      "variants": [
+        {
+          "name": "parameter survives projection alias before RETURN selected",
+          "vars": {
+            "action": "RETURN selected"
+          },
+          "params": {
+            "selected": "chosen"
+          },
+          "assert": {
+            "node_ids": [
+              "chosen"
+            ]
+          },
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceNode) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": false
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "parameter survives projection alias before SET selected.selected=true RETURN selected",
+          "vars": {
+            "action": "SET selected.selected=true RETURN selected"
+          },
+          "params": {
+            "selected": "chosen"
+          },
+          "assert": {
+            "node_ids": [
+              "chosen"
+            ]
+          },
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceNode) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": true
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "parameter survives projection alias before SET selected.selected=true",
+          "vars": {
+            "action": "SET selected.selected=true"
+          },
+          "params": {
+            "selected": "chosen"
+          },
+          "assert": "no_error",
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceNode) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": true
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceNode"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "fixed prefix and terminal parameter retain independent bindings",
+      "template": "MATCH (entry:ParameterNamespaceEntry)-[:ParameterNamespacePrefix]->(:ParameterNamespaceBoundary)-[:ParameterNamespaceWalk*1..2]->(terminal:ParameterNamespaceTerminal {key:$terminal}) {{action}}",
+      "fixture": {
+        "nodes": [
+          {
+            "id": "entry",
+            "kinds": [
+              "ParameterNamespaceEntry"
+            ]
+          },
+          {
+            "id": "boundary",
+            "kinds": [
+              "ParameterNamespaceBoundary"
+            ]
+          },
+          {
+            "id": "chosen",
+            "kinds": [
+              "ParameterNamespaceTerminal"
+            ],
+            "properties": {
+              "key": "chosen",
+              "selected": false
+            }
+          },
+          {
+            "id": "other",
+            "kinds": [
+              "ParameterNamespaceTerminal"
+            ],
+            "properties": {
+              "key": "other",
+              "selected": false
+            }
+          }
+        ],
+        "edges": [
+          {
+            "start_id": "entry",
+            "end_id": "boundary",
+            "kind": "ParameterNamespacePrefix"
+          },
+          {
+            "start_id": "boundary",
+            "end_id": "chosen",
+            "kind": "ParameterNamespaceWalk"
+          },
+          {
+            "start_id": "boundary",
+            "end_id": "other",
+            "kind": "ParameterNamespaceWalk"
+          }
+        ]
+      },
+      "variants": [
+        {
+          "name": "bound terminal parameter before RETURN terminal",
+          "vars": {
+            "action": "RETURN terminal"
+          },
+          "params": {
+            "terminal": "chosen"
+          },
+          "assert": {
+            "node_ids": [
+              "chosen"
+            ]
+          },
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceTerminal) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceTerminal"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": false
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceTerminal"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "bound terminal parameter before SET terminal.selected=true RETURN terminal",
+          "vars": {
+            "action": "SET terminal.selected=true RETURN terminal"
+          },
+          "params": {
+            "terminal": "chosen"
+          },
+          "assert": {
+            "node_ids": [
+              "chosen"
+            ]
+          },
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceTerminal) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceTerminal"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": true
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceTerminal"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "bound terminal parameter before SET terminal.selected=true",
+          "vars": {
+            "action": "SET terminal.selected=true"
+          },
+          "params": {
+            "terminal": "chosen"
+          },
+          "assert": "no_error",
+          "post_assertions": [
+            {
+              "cypher": "MATCH (n:ParameterNamespaceTerminal) RETURN n",
+              "assert": {
+                "node_records": [
+                  {
+                    "id": "chosen",
+                    "kinds": [
+                      "ParameterNamespaceTerminal"
+                    ],
+                    "props": {
+                      "key": "chosen",
+                      "selected": true
+                    }
+                  },
+                  {
+                    "id": "other",
+                    "kinds": [
+                      "ParameterNamespaceTerminal"
+                    ],
+                    "props": {
+                      "key": "other",
+                      "selected": false
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

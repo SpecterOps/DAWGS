@@ -52,6 +52,23 @@ func TestAppendJSONLFileValidatesRunIdentityAndDuplicateRounds(t *testing.T) {
 	require.ErrorContains(t, appendJSONLFile(path, []CaseResult{record(2, "candidate", "run-1", "binary")}), "duplicate record")
 	require.ErrorContains(t, appendJSONLFile(path, []CaseResult{record(3, "incumbent", "run-1", "binary")}), "run identity mismatch")
 	require.ErrorContains(t, appendJSONLFile(path, []CaseResult{record(3, "candidate", "run-2", "binary")}), "run identity mismatch")
+
+	runtimePool := record(4, "candidate", "run-1", "binary")
+	runtimePool.Environment.Invocation = []string{"-" + flagPostgresRuntimePool}
+	mixed := []CaseResult{record(3, "candidate", "run-1", "binary"), runtimePool}
+	require.ErrorContains(t, appendJSONLFile(path, mixed), "treatment options mismatch")
+	require.ErrorContains(t, appendJSONLFile(path, []CaseResult{runtimePool}), "treatment options mismatch")
+	records, err = readJSONLFile(path)
+	require.NoError(t, err)
+	require.Len(t, records, 2, "a rejected append leaves the artifact intact")
+
+	withSelector := record(1, "candidate", "run-2", "binary")
+	withSelector.Environment.Invocation = []string{"-postgres-force-shortest-executor", "SP-S3-U-D"}
+	appended := record(2, "candidate", "run-2", "binary")
+	appended.Environment.Invocation = []string{"-postgres-force-shortest-executor", "ASP-I1-U-DAG+MAT-M0"}
+	require.ErrorContains(t, validateJSONLAppend([]CaseResult{withSelector}, []CaseResult{appended}), "treatment options mismatch")
+	appended.Environment.Invocation = []string{"--postgres-force-shortest-executor=SP-S3-U-D"}
+	require.NoError(t, validateJSONLAppend([]CaseResult{withSelector}, []CaseResult{appended}))
 }
 
 // TestComputeDurationStatsRejectsEmptyDurations verifies that aggregate statistics cannot be fabricated without at least one timing observation.

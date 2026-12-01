@@ -13,22 +13,38 @@ import (
 	"github.com/specterops/dawgs/graph"
 )
 
+// emptyKindSnapshot supplies an immutable base for isolated in-memory views.
 var emptyKindSnapshot = &kindSnapshot{}
 
 // transactionKindMapper retains a shared immutable snapshot and allocates small
 // private overlays only when it learns metadata. Registrations remain private
 // until the actual owning transaction commits.
 type transactionKindMapper struct {
-	tx                  *transaction
-	snapshot            *kindSnapshot
-	kinds               map[graph.Kind]int16
-	ids                 map[int16]graph.Kind
-	registeredKinds     map[graph.Kind]int16
-	registeredIDs       map[int16]graph.Kind
-	registeredEpoch     uint64
+	// source supplies metadata SQL, shared state and transaction facts independently of graph dispatch.
+	source kindMetadataSource
+
+	// snapshot retains the committed base or a private authoritative catalog.
+	snapshot *kindSnapshot
+
+	// kinds contains only mappings learned through this SQL unit.
+	kinds map[graph.Kind]int16
+
+	// ids is the inverse private lookup delta used by memory-only decoding.
+	ids map[int16]graph.Kind
+
+	// registeredKinds retains registrations until their actual SQL unit succeeds.
+	registeredKinds map[graph.Kind]int16
+
+	// registeredIDs is the inverse private registration delta.
+	registeredIDs map[int16]graph.Kind
+
+	// registeredEpoch prevents old registrations from crossing a publication fence.
+	registeredEpoch uint64
+
+	// hasUncommittedKinds excludes private registrations from compilation retention.
 	hasUncommittedKinds bool
-	// privateCatalog is an authoritative view from the owning transaction,
-	// used by schema assertion and stable-snapshot catalog reconciliation.
+
+	// privateCatalog is an authoritative view used by schema assertion or an unverifiable SQL snapshot.
 	privateCatalog bool
 }
 
@@ -38,28 +54,54 @@ type metadataTransaction struct {
 	*transaction
 }
 
+// Raw executes trusted SQL without refreshing metadata or changing graph routing.
 func (s metadataTransaction) Raw(statement string, parameters map[string]any) graph.Result {
 	return s.transaction.raw(statement, parameters)
 }
 
+// metadataCache borrows the owning manager's committed metadata when available.
+func (s metadataTransaction) metadataCache() *kindCache {
+	if s.schemaManager == nil {
+		return nil
+	}
+
+	return s.schemaManager.kindCache
+}
+
+// metadataSQLState preserves ordinary PostgreSQL's idle-autocommit refresh gate.
+func (s metadataTransaction) metadataSQLState() kindMetadataSQLState {
+	return kindMetadataSQLState{
+		inTransaction: s.tx != nil,
+		isolation:     s.isolation,
+		canRefresh:    s.tx == nil && s.conn != nil && !s.conn.Conn().PgConn().IsBusy() && s.conn.Conn().PgConn().TxStatus() == 'I',
+	}
+}
+
+// invalidateKindTranslations retires both compilation layers owned by the manager.
+func (s metadataTransaction) invalidateKindTranslations() {
+	s.schemaManager.invalidateKindTranslations()
+}
+
+// base pins the first committed snapshot without copying its maps.
 func (s *transactionKindMapper) base() *kindSnapshot {
 	if s.snapshot == nil {
 		s.snapshot = emptyKindSnapshot
-		if s.tx != nil && s.tx.schemaManager != nil {
-			s.snapshot = s.tx.schemaManager.kindCache.current.Load()
+		if cache := s.cache(); cache != nil {
+			s.snapshot = cache.current.Load()
 		}
 	}
 	return s.snapshot
 }
 
+// latest permits compatible shared fallback while fencing stable snapshots across epochs.
 func (s *transactionKindMapper) latest() *kindSnapshot {
 	base := s.base()
 	if s.privateCatalog {
 		return base
 	}
-	if s.tx != nil && s.tx.schemaManager != nil {
-		latest := s.tx.schemaManager.kindCache.current.Load()
-		if latest.epoch != base.epoch && s.tx.tx != nil && stableSnapshotIsolation(s.tx.isolation) {
+	if cache := s.cache(); cache != nil {
+		latest := cache.current.Load()
+		if latest.epoch != base.epoch && s.sqlState().inTransaction && stableSnapshotIsolation(s.sqlState().isolation) {
 			return base
 		}
 		return latest
@@ -71,27 +113,21 @@ func (s *transactionKindMapper) latest() *kindSnapshot {
 // changed epoch against their own database snapshot; READ COMMITTED transactions
 // discard incompatible lookups while revalidating their own registrations.
 func (s *transactionKindMapper) adopt() error {
-	if s == nil || s.tx == nil || s.tx.schemaManager == nil || s.privateCatalog {
+	if s.cache() == nil || s.privateCatalog {
 		return nil
 	}
-	latest := s.tx.schemaManager.kindCache.current.Load()
-	if latest.epoch != s.base().epoch && s.tx.tx != nil && stableSnapshotIsolation(s.tx.isolation) {
+	latest := s.cache().current.Load()
+	if latest.epoch != s.base().epoch && s.sqlState().inTransaction && stableSnapshotIsolation(s.sqlState().isolation) {
 		// BEGIN does not establish PostgreSQL's snapshot. Read the catalog
 		// through this transaction to match whichever snapshot its first data
 		// statement acquired, including when this read is that first statement.
-		started := time.Now()
-		kinds, err := query.On(metadataTransaction{s.tx}).SelectKinds()
-		s.tx.recordKindWork("kind_refresh", started)
+		kinds, err := s.readCatalog()
 		if err != nil {
 			return err
 		}
-		ids := make(map[int16]graph.Kind, len(kinds))
-		for kind, id := range kinds {
-			ids[id] = kind
-		}
 		// Keep the original publication fence: this private view must never
 		// resurrect mappings removed from shared metadata by the refresh.
-		s.snapshot = &kindSnapshot{kinds: kinds, ids: ids, epoch: s.base().epoch, loaded: true}
+		s.snapshot = kindSnapshotFromCatalog(kinds, s.base().epoch)
 		s.kinds, s.ids = nil, nil
 		s.privateCatalog = true
 		return nil
@@ -106,8 +142,8 @@ func (s *transactionKindMapper) adopt() error {
 				names = append(names, kind.String())
 			}
 			started := time.Now()
-			kinds, err := query.On(metadataTransaction{s.tx}).SelectKindsByNames(names)
-			s.tx.recordKindWork("kind_lookup", started)
+			kinds, err := query.OnExecutor(s.source).SelectKindsByNames(names)
+			s.source.recordKindWork("kind_lookup", started)
 			if err != nil {
 				return err
 			}
@@ -128,6 +164,7 @@ func (s *transactionKindMapper) adopt() error {
 	return nil
 }
 
+// kindID resolves private registrations, private lookups and compatible shared snapshots in order.
 func (s *transactionKindMapper) kindID(kind graph.Kind) (int16, bool) {
 	if id, ok := s.registeredKinds[kind]; ok {
 		return id, true
@@ -142,6 +179,7 @@ func (s *transactionKindMapper) kindID(kind graph.Kind) (int16, bool) {
 	return id, ok
 }
 
+// learn retains a SQL-visible mapping in the owning operation's small private delta.
 func (s *transactionKindMapper) learn(kind graph.Kind, id int16) {
 	s.base()
 	if s.kinds == nil {
@@ -151,6 +189,7 @@ func (s *transactionKindMapper) learn(kind graph.Kind, id int16) {
 	s.kinds[kind], s.ids[id] = id, kind
 }
 
+// register retains a registration with its original publication fence.
 func (s *transactionKindMapper) register(kind graph.Kind, id int16) {
 	s.base()
 	if s.registeredKinds == nil {
@@ -161,6 +200,7 @@ func (s *transactionKindMapper) register(kind graph.Kind, id int16) {
 	s.registeredKinds[kind], s.registeredIDs[id] = id, kind
 }
 
+// MapKinds resolves names with targeted SQL misses, without registering or caching negative answers.
 func (s *transactionKindMapper) MapKinds(ctx context.Context, kinds graph.Kinds) ([]int16, error) {
 	if len(kinds) == 0 {
 		return []int16{}, nil
@@ -178,15 +218,15 @@ func (s *transactionKindMapper) MapKinds(ctx context.Context, kinds graph.Kinds)
 		}
 	}
 	started := time.Now()
-	found, err := query.On(metadataTransaction{s.tx}).SelectKindsByNames(names)
-	s.tx.recordKindWork("kind_lookup", started)
+	found, err := query.OnExecutor(s.source).SelectKindsByNames(names)
+	s.source.recordKindWork("kind_lookup", started)
 	if err != nil {
 		return nil, err
 	}
 	for kind, id := range found {
 		s.learn(kind, id)
 	}
-	if s.tx.tx == nil {
+	if !s.sqlState().inTransaction {
 		s.publish()
 	}
 	ids, missing = s.mapKinds(kinds)
@@ -196,6 +236,7 @@ func (s *transactionKindMapper) MapKinds(ctx context.Context, kinds graph.Kinds)
 	return ids, nil
 }
 
+// mapKinds partitions known identifiers and missing names without SQL.
 func (s *transactionKindMapper) mapKinds(kinds graph.Kinds) ([]int16, graph.Kinds) {
 	ids := make([]int16, 0, len(kinds))
 	var missing graph.Kinds
@@ -209,6 +250,7 @@ func (s *transactionKindMapper) mapKinds(kinds graph.Kinds) ([]int16, graph.Kind
 	return ids, missing
 }
 
+// MapKind resolves one name using the same private/shared lookup rules.
 func (s *transactionKindMapper) MapKind(ctx context.Context, kind graph.Kind) (int16, error) {
 	ids, err := s.MapKinds(ctx, graph.Kinds{kind})
 	if err != nil {
@@ -217,23 +259,24 @@ func (s *transactionKindMapper) MapKind(ctx context.Context, kind graph.Kind) (i
 	return ids[0], nil
 }
 
+// AssertKinds registers missing names inside the supplied SQL scope and stages publication.
 func (s *transactionKindMapper) AssertKinds(ctx context.Context, kinds graph.Kinds) ([]int16, error) {
 	for _, kind := range kinds {
 		if _, ok := s.kindID(kind); ok {
 			continue
 		}
 		started := time.Now()
-		id, err := query.On(metadataTransaction{s.tx}).InsertOrGetKind(kind)
+		id, err := query.OnExecutor(s.source).InsertOrGetKind(kind)
 		// A concurrent insertion may commit after this statement's snapshot.
 		if errors.Is(err, pgx.ErrNoRows) {
-			id, err = query.On(metadataTransaction{s.tx}).InsertOrGetKind(kind)
+			id, err = query.OnExecutor(s.source).InsertOrGetKind(kind)
 		}
-		s.tx.recordKindWork("kind_register", started)
+		s.source.recordKindWork("kind_register", started)
 		if err != nil {
 			return nil, err
 		}
 		s.register(kind, id)
-		if s.tx.tx != nil {
+		if s.sqlState().inTransaction {
 			s.hasUncommittedKinds = true
 		} else {
 			s.publish()
@@ -259,8 +302,8 @@ func (s *transactionKindMapper) MapKindIDs(ctx context.Context, ids []int16) (gr
 			kind, ok = s.latest().ids[id]
 		}
 		if !ok {
-			if s.tx != nil && s.tx.schemaManager != nil {
-				s.tx.schemaManager.kindCache.invalidate()
+			if cache := s.cache(); cache != nil {
+				cache.invalidate()
 			}
 			return nil, fmt.Errorf("unable to map kind id: %d", id)
 		}
@@ -269,6 +312,7 @@ func (s *transactionKindMapper) MapKindIDs(ctx context.Context, ids []int16) (gr
 	return kinds, nil
 }
 
+// MapKindID decodes one identifier without issuing nested SQL.
 func (s *transactionKindMapper) MapKindID(ctx context.Context, id int16) (graph.Kind, error) {
 	kinds, err := s.MapKindIDs(ctx, []int16{id})
 	if err != nil {
@@ -283,15 +327,19 @@ func (s *transactionKindMapper) bypassTranslations() bool {
 	// A private lookup may see an opaque raw catalog write in this transaction.
 	// Its ID is no more suitable for translation retention than a registration.
 	return s.privateCatalog || s.hasUncommittedKinds || (len(s.registeredKinds) > 0 && s.registeredEpoch != s.base().epoch) ||
-		(s.tx != nil && s.tx.tx != nil && len(s.kinds) > 0) ||
-		(s.tx != nil && s.tx.schemaManager != nil && s.base().epoch != s.tx.schemaManager.kindCache.current.Load().epoch)
+		(len(s.kinds) > 0 && s.sqlState().inTransaction) ||
+		(s.cache() != nil && s.base().epoch != s.cache().current.Load().epoch)
 }
 
+// publish merges only private deltas after known SQL success.
 func (s *transactionKindMapper) publish() {
-	if s == nil || s.tx == nil || s.tx.schemaManager == nil || len(s.kinds)+len(s.registeredKinds) == 0 {
+	cache := s.cache()
+	if cache == nil {
 		return
 	}
-	cache := s.tx.schemaManager.kindCache
+	if len(s.kinds)+len(s.registeredKinds) == 0 {
+		return
+	}
 	changes := s.kinds
 	if len(changes) == 0 {
 		changes = s.registeredKinds
@@ -321,48 +369,16 @@ func (s *transaction) serviceKinds() error {
 	if s.schemaManager == nil {
 		return nil
 	}
-	cache := s.schemaManager.kindCache
-	if cache.pending() && s.tx == nil && s.conn != nil && !s.conn.Conn().PgConn().IsBusy() && s.conn.Conn().PgConn().TxStatus() == 'I' {
-		cold := !cache.current.Load().loaded
-		if cold {
-			if err := cache.lockRefresh(s.ctx); err != nil {
-				return err
-			}
-		} else if !cache.tryLockRefresh() {
-			return s.kindMapper.adopt()
-		}
-		defer cache.unlockRefresh()
-		for cache.pending() {
-			if _, err := s.reloadKinds(false); err != nil {
-				return err
-			}
-			if !cold || cache.current.Load().loaded {
-				break
-			}
-		}
-	}
-	return s.kindMapper.adopt()
+
+	return s.kindMapper.service(s.ctx)
 }
 
-// reloadKinds performs I/O outside both metadata locks. Only an unchanged
-// publication generation may install the returned full catalog view.
+// reloadKinds reloads through the same supplied-executor service used by independent sessions.
 func (s *transaction) reloadKinds(force bool) (bool, error) {
-	cache := s.schemaManager.kindCache
-	base, generation := cache.current.Load(), cache.requested.Load()
-	started := time.Now()
-	kinds, err := query.On(metadataTransaction{s}).SelectKinds()
-	s.recordKindWork("kind_refresh", started)
-	if err != nil {
-		return false, err
-	}
-	installed := cache.replace(base, generation, kinds, force, s.schemaManager.invalidateKindTranslations)
-	if !installed {
-		cache.invalidate()
-	}
-	return installed, nil
+	return s.kindMapper.reload(force)
 }
 
-// Existing collectors receive one sample per actual metadata operation. Warm
+// recordKindWork sends existing collectors one sample per actual metadata operation. Warm
 // bookkeeping does not read a clock or emit samples.
 func (s *transaction) recordKindWork(class string, started time.Time) {
 	if s.schemaManager != nil {

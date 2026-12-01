@@ -33,6 +33,39 @@ func TestModesForRoundAlternatesBackendOrderWithoutMutatingConfig(t *testing.T) 
 	require.Equal(t, []ExecutionMode{ModePostgresSQL, ModeNeo4j}, modes)
 }
 
+// TestParseConfigPostgresRuntimePool keeps the production pool arm available
+// and rejects options that would bypass or mix its driver execution path.
+func TestParseConfigPostgresRuntimePool(t *testing.T) {
+	const runtimePoolFlag = "-" + flagPostgresRuntimePool
+	env := func(string) string { return "" }
+	cfg, err := parseConfig(nil, env)
+	require.NoError(t, err)
+	require.False(t, cfg.PostgresRuntimePool)
+
+	cfg, err = parseConfig([]string{runtimePoolFlag}, env)
+	require.NoError(t, err)
+	require.True(t, cfg.PostgresRuntimePool)
+
+	for _, args := range [][]string{
+		{"-postgres-force-shortest-executor", "SP-S4-C-D"},
+		{"-postgres-force-expansion-search", "EXPANSION-SUFFIX-SEEDED-REVERSE"},
+		{"-postgres-expansion-orientation-shadow"},
+		{"-postgres-references"},
+		{"-concurrency", "1"},
+		{"-existing-graph", "-anchor-manifest", "anchors.json"},
+	} {
+		_, err := parseConfig(append([]string{runtimePoolFlag}, args...), env)
+		require.Errorf(t, err, "expected rejection for %v", args)
+	}
+}
+
+// TestParseConfigRejectsLegacyTopologyCache prevents a retired capture flag
+// from silently selecting the SQL runner.
+func TestParseConfigRejectsLegacyTopologyCache(t *testing.T) {
+	_, err := parseConfig([]string{"-" + legacyTopologyCacheFlag}, func(string) string { return "" })
+	require.ErrorContains(t, err, "flag provided but not defined: -"+legacyTopologyCacheFlag)
+}
+
 // TestParseConfigRequiresCompleteGateInputs verifies that baseline gating cannot be enabled without its paired candidate artifact.
 func TestParseConfigRequiresCompleteGateInputs(t *testing.T) {
 	_, err := parseConfig([]string{"-gate-baseline", "baseline.jsonl"}, func(string) string { return "" })

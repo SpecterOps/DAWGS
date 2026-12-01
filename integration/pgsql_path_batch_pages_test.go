@@ -39,15 +39,15 @@ type pathBatchPageCoverage struct {
 // check complete-value membership, row count, and duplicate multiplicity.
 // Equality is asserted only when the page includes the entire result multiset.
 func TestPostgreSQLPathBatchCorpusPages(t *testing.T) {
-	entries, nodes, edges := pathBatchCorpus(t)
+	corpus := pathBatchCorpus(t)
 	session := Open(t, Options{
 		RequireDriver:        pg.DriverName,
 		SkipIfNoConnection:   true,
 		SkipIfDriverMismatch: true,
 		GraphName:            "path_batch_corpus",
 		CleanupMode:          CloseOnly,
-		ExtraNodeKinds:       nodes,
-		ExtraEdgeKinds:       edges,
+		ExtraNodeKinds:       corpus.kinds.nodes,
+		ExtraEdgeKinds:       corpus.kinds.edges,
 	})
 	driver := session.DB.(*pg.Driver)
 	selected, ok := driver.DefaultGraph()
@@ -56,7 +56,7 @@ func TestPostgreSQLPathBatchCorpusPages(t *testing.T) {
 	for _, mode := range []translate.OptimizerMode{translate.OptimizerEnabled, translate.OptimizerDisabled} {
 		t.Run(string(mode), func(t *testing.T) {
 			equal, membership, rows := 0, 0, 0
-			for _, entry := range entries {
+			for _, entry := range corpus.entries {
 				tc := entry.test
 				parsed, err := frontend.ParseCypher(frontend.NewContext(), tc.Cypher)
 				if err != nil || !pathBatchDirectPathProjection(parsed) {

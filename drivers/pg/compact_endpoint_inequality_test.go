@@ -47,12 +47,12 @@ func TestCompactBuilderEndpointInequalityRebindsWarmEndpoints(t *testing.T) {
 		before := manager.compilationCache.Stats()
 		compiled, err := manager.compileWithMapperAndCompactSearch(context.Background(), prepared.source, prepared.parameters, 7, &prepared.identity, prepared.translationQuery, manager, true)
 		require.NoError(t, err)
-		require.Contains(t, compiled.statement, "all_shortest_paths_dag_v2")
+		require.Contains(t, compiled.Statement, "all_shortest_paths_dag_v2")
 		if previousSQL != "" {
-			require.Equal(t, previousSQL, compiled.statement)
+			require.Equal(t, previousSQL, compiled.Statement)
 			require.Greater(t, manager.compilationCache.Stats().Hits, before.Hits)
 		}
-		previousSQL = compiled.statement
+		previousSQL = compiled.Statement
 
 		coldManager := NewSchemaManager(nil, 0)
 		t.Cleanup(func() {
@@ -61,7 +61,7 @@ func TestCompactBuilderEndpointInequalityRebindsWarmEndpoints(t *testing.T) {
 		})
 		cold, err := coldManager.compileWithMapperAndCompactSearch(context.Background(), prepared.source, prepared.parameters, 7, &prepared.identity, prepared.translationQuery, coldManager, true)
 		require.NoError(t, err)
-		require.Equal(t, cold.statement, compiled.statement)
-		require.Equal(t, cold.bindings, compiled.bindings)
+		require.Equal(t, cold.Statement, compiled.Statement)
+		require.Equal(t, cold.Parameters, compiled.Parameters)
 	}
 }

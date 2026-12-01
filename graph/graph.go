@@ -319,6 +319,15 @@ type Batch interface {
 	Commit() error
 }
 
+// Wiper is the optional whole-database graph deletion capability. Discover it
+// through AsDriver so database switches preserve the operation.
+type Wiper interface {
+	// WipeGraph removes every graph's nodes and relationships atomically with
+	// retain. A failed retain rolls back the wipe. Ownership-aware drivers drain
+	// incompatible readers and publish a replacement view before returning success.
+	WipeGraph(ctx context.Context, retain TransactionDelegate) error
+}
+
 // NodeBatchCreator is the optional bulk node-create contract implemented by
 // database batches that can return generated IDs in input order.
 type NodeBatchCreator interface {

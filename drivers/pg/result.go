@@ -2,12 +2,25 @@ package pg
 
 import (
 	"context"
+	"errors"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/specterops/dawgs/graph"
 )
+
+// NewResult decodes supplied SQL rows using the caller's operation-local kind view.
+// It borrows the rows and metadata, starts no SQL and owns no transaction or lease.
+// The caller closes the result within its enclosing operation and owns late-error
+// reporting. The same decoder serves ordinary PostgreSQL and independent consumers.
+func NewResult(ctx context.Context, rows pgx.Rows, mapper KindMapper) graph.Result {
+	return &queryResult{
+		ctx:        ctx,
+		rows:       rows,
+		kindMapper: mapper,
+	}
+}
 
 // queryResult adapts pgx rows to graph.Result, caching column names and decoding JSON values for each current row.
 type queryResult struct {
@@ -25,6 +38,9 @@ type queryResult struct {
 
 	// kindMapper resolves database kind identifiers while scanning graph values.
 	kindMapper KindMapper
+
+	// readErr retains a Values failure even when pgx does not preserve it in Err.
+	readErr error
 }
 
 func (s *queryResult) Values() []any {
@@ -47,6 +63,8 @@ func (s *queryResult) Next() bool {
 		if values, err := s.rows.Values(); err == nil {
 			s.values = decodeJSONValues(values, fields)
 			return true
+		} else {
+			s.readErr = err
 		}
 	}
 
@@ -76,8 +94,9 @@ func (s *queryResult) Scan(targets ...any) error {
 	return graph.ScanNextResult(s, targets...)
 }
 
+// Error preserves client decoding failures alongside any terminal row-stream error.
 func (s *queryResult) Error() error {
-	return s.rows.Err()
+	return errors.Join(s.readErr, s.rows.Err())
 }
 
 func (s *queryResult) Close() {

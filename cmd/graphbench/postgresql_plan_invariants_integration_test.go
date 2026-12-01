@@ -21,6 +21,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -33,6 +34,67 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/specterops/dawgs/testutil"
 	"github.com/stretchr/testify/require"
+)
+
+const (
+	// ensureBidirectionalAllShortestPathWorkspaceQuery prepares the all-shortest-paths
+	// diagnostic workspace tables on the calling session.
+	ensureBidirectionalAllShortestPathWorkspaceQuery = "select public.ensure_bidirectional_all_shortest_path_workspace()"
+
+	// ensureBidirectionalAllShortestPathTelemetryWorkspaceQuery prepares the
+	// all-shortest-paths diagnostic telemetry tables on the calling session.
+	ensureBidirectionalAllShortestPathTelemetryWorkspaceQuery = "select public.ensure_bidirectional_all_shortest_path_telemetry_workspace()"
+
+	// beginBidirectionalAllShortestPathDiagnosticQuery marks one invocation begun in
+	// the all-shortest-paths diagnostic workspace.
+	beginBidirectionalAllShortestPathDiagnosticQuery = "select public.begin_bidirectional_all_shortest_path_diagnostic_v1($1)"
+
+	// clearBidirectionalAllShortestPathDiagnosticQuery removes one invocation's rows
+	// from the all-shortest-paths diagnostic workspace.
+	clearBidirectionalAllShortestPathDiagnosticQuery = "select public.clear_bidirectional_all_shortest_path_diagnostic_v1($1)"
+
+	// readBidirectionalAllShortestPathDiagnosticQuery reads one invocation's recorded
+	// all-shortest-paths diagnostic rows as text, empty when unrecorded.
+	readBidirectionalAllShortestPathDiagnosticQuery = "select coalesce(public.read_bidirectional_all_shortest_path_diagnostic_v1($1)::text, '')"
+
+	// ensureBidirectionalShortestPathWorkspaceQuery prepares the bidirectional
+	// shortest-path diagnostic workspace tables on the calling session.
+	ensureBidirectionalShortestPathWorkspaceQuery = "select public.ensure_bidirectional_shortest_path_workspace()"
+
+	// ensureBidirectionalShortestPathTelemetryWorkspaceQuery prepares the bidirectional
+	// shortest-path diagnostic telemetry tables on the calling session.
+	ensureBidirectionalShortestPathTelemetryWorkspaceQuery = "select public.ensure_bidirectional_shortest_path_telemetry_workspace()"
+
+	// beginBidirectionalShortestPathDiagnosticQuery marks one invocation begun in the
+	// bidirectional shortest-path diagnostic workspace.
+	beginBidirectionalShortestPathDiagnosticQuery = "select public.begin_bidirectional_shortest_path_diagnostic_v1($1)"
+
+	// clearBidirectionalShortestPathDiagnosticQuery removes one invocation's rows from
+	// the bidirectional shortest-path diagnostic workspace.
+	clearBidirectionalShortestPathDiagnosticQuery = "select public.clear_bidirectional_shortest_path_diagnostic_v1($1)"
+
+	// readBidirectionalShortestPathDiagnosticQuery reads one invocation's recorded
+	// bidirectional shortest-path diagnostic rows as text, empty when unrecorded.
+	readBidirectionalShortestPathDiagnosticQuery = "select coalesce(public.read_bidirectional_shortest_path_diagnostic_v1($1)::text, '')"
+
+	// ensureAllShortestPathsA1DiagnosticWorkspaceQuery prepares the A1 all-shortest-paths
+	// diagnostic workspace tables on the calling session.
+	ensureAllShortestPathsA1DiagnosticWorkspaceQuery = "select public.ensure_all_shortest_paths_a1_diagnostic_workspace_v1()"
+
+	// beginAllShortestPathsA1DiagnosticQuery marks one invocation begun in the A1
+	// all-shortest-paths diagnostic workspace.
+	beginAllShortestPathsA1DiagnosticQuery = "select public.begin_all_shortest_paths_a1_diagnostic_v1($1)"
+
+	// clearAllShortestPathsA1DiagnosticQuery removes one invocation's rows from the
+	// A1 all-shortest-paths diagnostic workspace.
+	clearAllShortestPathsA1DiagnosticQuery = "select public.clear_all_shortest_paths_a1_diagnostic_v1($1)"
+
+	// readAllShortestPathsA1DiagnosticQuery reads one invocation's recorded A1
+	// all-shortest-paths diagnostic rows as text, empty when unrecorded.
+	readAllShortestPathsA1DiagnosticQuery = "select coalesce(public.read_all_shortest_paths_a1_diagnostic_v1($1)::text, '')"
+
+	// setLocalStatementTimeoutQuery bounds SQL executed by the cancellation probe's transaction.
+	setLocalStatementTimeoutQuery = "select set_config('statement_timeout', $1, true)"
 )
 
 // TestPostgreSQLBidirectionalOperationalPoolMatrix exercises the required
@@ -297,9 +359,9 @@ func TestPostgreSQLA1AllShortestDiagnosticCancellationAndSessionIsolation(t *tes
 	require.NotEqual(t, firstPID, secondPID)
 	// Materialize the session-local diagnostic tables outside rollback checks so
 	// the test can inspect an empty receipt after a cancelled transaction.
-	_, err = first.Exec(ctx, "select public.ensure_all_shortest_paths_a1_diagnostic_workspace_v1()")
+	_, err = first.Exec(ctx, ensureAllShortestPathsA1DiagnosticWorkspaceQuery)
 	require.NoError(t, err)
-	_, err = second.Exec(ctx, "select public.ensure_all_shortest_paths_a1_diagnostic_workspace_v1()")
+	_, err = second.Exec(ctx, ensureAllShortestPathsA1DiagnosticWorkspaceQuery)
 	require.NoError(t, err)
 
 	drain := func(tx pgx.Tx) int64 {
@@ -317,7 +379,7 @@ func TestPostgreSQLA1AllShortestDiagnosticCancellationAndSessionIsolation(t *tes
 	}
 	readCalls := func(tx pgx.Tx, invocationID string) (int64, bool) {
 		var raw string
-		err := tx.QueryRow(ctx, "select coalesce(public.read_all_shortest_paths_a1_diagnostic_v1($1)::text, '')", invocationID).Scan(&raw)
+		err := tx.QueryRow(ctx, readAllShortestPathsA1DiagnosticQuery, invocationID).Scan(&raw)
 		require.NoError(t, err)
 		if raw == "" {
 			return 0, false
@@ -334,9 +396,9 @@ func TestPostgreSQLA1AllShortestDiagnosticCancellationAndSessionIsolation(t *tes
 	secondTx, err := second.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadWrite})
 	require.NoError(t, err)
 	const sharedInvocation = "a1-same-key-different-sessions"
-	_, err = firstTx.Exec(ctx, "select public.begin_all_shortest_paths_a1_diagnostic_v1($1)", sharedInvocation)
+	_, err = firstTx.Exec(ctx, beginAllShortestPathsA1DiagnosticQuery, sharedInvocation)
 	require.NoError(t, err)
-	_, err = secondTx.Exec(ctx, "select public.begin_all_shortest_paths_a1_diagnostic_v1($1)", sharedInvocation)
+	_, err = secondTx.Exec(ctx, beginAllShortestPathsA1DiagnosticQuery, sharedInvocation)
 	require.NoError(t, err)
 	require.Equal(t, records[0].RowCount, drain(firstTx))
 	firstCalls, found := readCalls(firstTx, sharedInvocation)
@@ -345,7 +407,7 @@ func TestPostgreSQLA1AllShortestDiagnosticCancellationAndSessionIsolation(t *tes
 	secondCalls, found := readCalls(secondTx, sharedInvocation)
 	require.True(t, found)
 	require.Zero(t, secondCalls)
-	_, err = firstTx.Exec(ctx, "select public.clear_all_shortest_paths_a1_diagnostic_v1($1)", sharedInvocation)
+	_, err = firstTx.Exec(ctx, clearAllShortestPathsA1DiagnosticQuery, sharedInvocation)
 	require.NoError(t, err)
 	_, found = readCalls(firstTx, sharedInvocation)
 	require.False(t, found)
@@ -357,7 +419,7 @@ func TestPostgreSQLA1AllShortestDiagnosticCancellationAndSessionIsolation(t *tes
 	cancelTx, err := first.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadWrite})
 	require.NoError(t, err)
 	const cancelledInvocation = "a1-cancelled-replay"
-	_, err = cancelTx.Exec(ctx, "select public.begin_all_shortest_paths_a1_diagnostic_v1($1)", cancelledInvocation)
+	_, err = cancelTx.Exec(ctx, beginAllShortestPathsA1DiagnosticQuery, cancelledInvocation)
 	require.NoError(t, err)
 	_, err = cancelTx.Exec(ctx, "set local statement_timeout = '1ms'")
 	require.NoError(t, err)
@@ -376,13 +438,13 @@ func TestPostgreSQLA1AllShortestDiagnosticCancellationAndSessionIsolation(t *tes
 	_, found = readCalls(reuseTx, cancelledInvocation)
 	require.False(t, found, "rolled-back A1 diagnostic state must not survive")
 	const reuseInvocation = "a1-successful-reuse"
-	_, err = reuseTx.Exec(ctx, "select public.begin_all_shortest_paths_a1_diagnostic_v1($1)", reuseInvocation)
+	_, err = reuseTx.Exec(ctx, beginAllShortestPathsA1DiagnosticQuery, reuseInvocation)
 	require.NoError(t, err)
 	require.Equal(t, records[0].RowCount, drain(reuseTx))
 	reuseCalls, found := readCalls(reuseTx, reuseInvocation)
 	require.True(t, found)
 	require.Equal(t, int64(1), reuseCalls)
-	_, err = reuseTx.Exec(ctx, "select public.clear_all_shortest_paths_a1_diagnostic_v1($1)", reuseInvocation)
+	_, err = reuseTx.Exec(ctx, clearAllShortestPathsA1DiagnosticQuery, reuseInvocation)
 	require.NoError(t, err)
 	require.NoError(t, reuseTx.Commit(ctx))
 	t.Logf("cancelled A1 diagnostic in %s and reused backend PID %d without cross-session state from PID %d", cancellationLatency, firstPID, secondPID)
@@ -787,6 +849,13 @@ func TestPostgreSQLForcedShortestDirectPreflightSkipsAndFallsBackExactly(t *test
 
 // TestPostgreSQLForcedShortestDistanceCancellationReusesSession verifies prompt timeout cancellation, rollback recovery on the same backend PID, and successful replay of forced distance SQL.
 func TestPostgreSQLForcedShortestDistanceCancellationReusesSession(t *testing.T) {
+	const (
+		baselineStatementTimeout   = "10s"
+		cancellationTimeoutDivisor = 4
+		cancellationAttempts       = 3
+		maximumCancellationLatency = 250 * time.Millisecond
+	)
+
 	connection := os.Getenv("CONNECTION_STRING")
 	if connection == "" {
 		t.Skip("CONNECTION_STRING env var is not set")
@@ -824,45 +893,99 @@ func TestPostgreSQLForcedShortestDistanceCancellationReusesSession(t *testing.T)
 
 	tx, err := connectionHandle.BeginTx(ctx, postgresConcurrencyTxOptions())
 	require.NoError(t, err)
-	_, err = tx.Exec(ctx, "set local statement_timeout = '1ms'")
+	// Measure the forced SQL's uncancelled execution first. Fast hosts run it
+	// in 1.0-1.35 ms — right at PostgreSQL's minimum representable
+	// statement_timeout — where a fixed 1 ms cancellation attempt flakes with
+	// host jitter: some runs cancel, some complete. No transaction-local
+	// planner configuration reliably inflates this fixture's execution above
+	// that floor, so the cancellation stage adapts its timeout to a measured
+	// baseline and skips itself, with the measurement recorded, when no
+	// representable timeout can sit safely below the baseline on this host.
+	_, err = tx.Exec(ctx, setLocalStatementTimeoutQuery, baselineStatementTimeout)
 	require.NoError(t, err)
-	started := time.Now()
-	rows, queryErr := tx.Query(ctx, sqlQuery, queryArgs...)
-	if queryErr == nil {
-		for rows.Next() {
-			_, queryErr = rows.Values()
-			if queryErr != nil {
-				break
-			}
-		}
-		rows.Close()
-		if queryErr == nil {
-			queryErr = rows.Err()
-		}
+	measuredStarted := time.Now()
+	rows, measureErr := tx.Query(ctx, sqlQuery, queryArgs...)
+	require.NoError(t, measureErr)
+	measuredRows := 0
+	for rows.Next() {
+		_, measureErr = rows.Values()
+		require.NoError(t, measureErr)
+		measuredRows++
 	}
-	cancellationLatency := time.Since(started)
-	var postgresError *pgconn.PgError
-	require.ErrorAs(t, queryErr, &postgresError)
-	require.Equal(t, "57014", postgresError.Code)
-	require.Less(t, cancellationLatency, 250*time.Millisecond)
+	rows.Close()
+	require.NoError(t, rows.Err())
+	require.Equal(t, 1, measuredRows)
+	baseline := time.Since(measuredStarted)
 	require.NoError(t, tx.Rollback(ctx))
 
 	var reusedPID uint32
 	require.NoError(t, connectionHandle.QueryRow(ctx, "select pg_backend_pid()").Scan(&reusedPID))
 	require.Equal(t, backendPID, reusedPID)
 
-	rows, err = connectionHandle.Query(ctx, sqlQuery, queryArgs...)
+	// Reserve half the latency budget for cancellation and response overhead.
+	timeoutMS := int64(min(baseline/cancellationTimeoutDivisor, maximumCancellationLatency/2) / time.Millisecond)
+	if timeoutMS < 1 {
+		t.Skipf("forced distance SQL executes in %s; no representable statement_timeout sits safely below it on this host", baseline)
+	}
+
+	statementTimeout := fmt.Sprintf("%dms", timeoutMS)
+
+	tx, err = connectionHandle.BeginTx(ctx, postgresConcurrencyTxOptions())
 	require.NoError(t, err)
+	_, err = tx.Exec(ctx, setLocalStatementTimeoutQuery, statementTimeout)
+	require.NoError(t, err)
+	var cancellationLatency time.Duration
+	var queryErr error
+	for range cancellationAttempts {
+		attemptStarted := time.Now()
+		rows, attemptErr := tx.Query(ctx, sqlQuery, queryArgs...)
+		if attemptErr == nil {
+			for rows.Next() {
+				_, attemptErr = rows.Values()
+				if attemptErr != nil {
+					break
+				}
+			}
+			rows.Close()
+			if attemptErr == nil {
+				attemptErr = rows.Err()
+			}
+		}
+		queryErr = attemptErr
+		var attemptPostgresError *pgconn.PgError
+		if errors.As(attemptErr, &attemptPostgresError) && attemptPostgresError.Code == "57014" {
+			cancellationLatency = time.Since(attemptStarted)
+			break
+		}
+		require.NoError(t, attemptErr, "attempt completed within the adapted timeout without cancelling")
+		require.NoError(t, tx.Rollback(ctx), "fast attempt must roll back cleanly")
+		tx, err = connectionHandle.BeginTx(ctx, postgresConcurrencyTxOptions())
+		require.NoError(t, err)
+		_, err = tx.Exec(ctx, setLocalStatementTimeoutQuery, statementTimeout)
+		require.NoError(t, err)
+		queryErr = nil
+	}
+	var postgresError *pgconn.PgError
+	require.ErrorAs(t, queryErr, &postgresError)
+	require.Equal(t, "57014", postgresError.Code)
+	require.Less(t, cancellationLatency, maximumCancellationLatency)
+	require.NoError(t, tx.Rollback(ctx))
+
+	require.NoError(t, connectionHandle.QueryRow(ctx, "select pg_backend_pid()").Scan(&reusedPID))
+	require.Equal(t, backendPID, reusedPID)
+
+	rows, replayErr := connectionHandle.Query(ctx, sqlQuery, queryArgs...)
+	require.NoError(t, replayErr)
 	rowCount := 0
 	for rows.Next() {
-		_, err = rows.Values()
-		require.NoError(t, err)
+		_, replayErr = rows.Values()
+		require.NoError(t, replayErr)
 		rowCount++
 	}
 	rows.Close()
 	require.NoError(t, rows.Err())
 	require.Equal(t, 1, rowCount)
-	t.Logf("cancelled exact SP-S3-U-D SQL in %s and reused backend PID %d", cancellationLatency, backendPID)
+	t.Logf("measured forced SP-S3-U-D SQL at %s, cancelled it with a %dms timeout in %s, and reused backend PID %d", baseline, timeoutMS, cancellationLatency, backendPID)
 }
 
 // TestPostgreSQLForcedShortestPathEdgeM0PlanResourcesAndConcurrency verifies direct edge-array hydration, zero local/temp/WAL usage, concurrency sample counts, and no edge work for a missing endpoint.
@@ -1298,13 +1421,13 @@ func TestPostgreSQLBidirectionalASPCancellationAndSessionIsolation(t *testing.T)
 	require.NotEqual(t, firstPID, secondPID)
 	// Materialize session-local telemetry tables outside the rollback checks so
 	// both sessions have the same schema but independent contents.
-	_, err = first.Exec(ctx, "select public.ensure_bidirectional_all_shortest_path_workspace()")
+	_, err = first.Exec(ctx, ensureBidirectionalAllShortestPathWorkspaceQuery)
 	require.NoError(t, err)
-	_, err = second.Exec(ctx, "select public.ensure_bidirectional_all_shortest_path_workspace()")
+	_, err = second.Exec(ctx, ensureBidirectionalAllShortestPathWorkspaceQuery)
 	require.NoError(t, err)
-	_, err = first.Exec(ctx, "select public.ensure_bidirectional_all_shortest_path_telemetry_workspace()")
+	_, err = first.Exec(ctx, ensureBidirectionalAllShortestPathTelemetryWorkspaceQuery)
 	require.NoError(t, err)
-	_, err = second.Exec(ctx, "select public.ensure_bidirectional_all_shortest_path_telemetry_workspace()")
+	_, err = second.Exec(ctx, ensureBidirectionalAllShortestPathTelemetryWorkspaceQuery)
 	require.NoError(t, err)
 
 	drain := func(tx pgx.Tx) int64 {
@@ -1322,7 +1445,7 @@ func TestPostgreSQLBidirectionalASPCancellationAndSessionIsolation(t *testing.T)
 	}
 	readCalls := func(tx pgx.Tx, invocationID string) (int64, bool) {
 		var raw string
-		err := tx.QueryRow(ctx, "select coalesce(public.read_bidirectional_all_shortest_path_diagnostic_v1($1)::text, '')", invocationID).Scan(&raw)
+		err := tx.QueryRow(ctx, readBidirectionalAllShortestPathDiagnosticQuery, invocationID).Scan(&raw)
 		require.NoError(t, err)
 		if raw == "" {
 			return 0, false
@@ -1346,9 +1469,9 @@ func TestPostgreSQLBidirectionalASPCancellationAndSessionIsolation(t *testing.T)
 	})
 	require.NoError(t, err)
 	const sharedInvocation = "same-key-different-sessions"
-	_, err = firstTx.Exec(ctx, "select public.begin_bidirectional_all_shortest_path_diagnostic_v1($1)", sharedInvocation)
+	_, err = firstTx.Exec(ctx, beginBidirectionalAllShortestPathDiagnosticQuery, sharedInvocation)
 	require.NoError(t, err)
-	_, err = secondTx.Exec(ctx, "select public.begin_bidirectional_all_shortest_path_diagnostic_v1($1)", sharedInvocation)
+	_, err = secondTx.Exec(ctx, beginBidirectionalAllShortestPathDiagnosticQuery, sharedInvocation)
 	require.NoError(t, err)
 	require.Equal(t, records[0].RowCount, drain(firstTx))
 	firstCalls, found := readCalls(firstTx, sharedInvocation)
@@ -1357,7 +1480,7 @@ func TestPostgreSQLBidirectionalASPCancellationAndSessionIsolation(t *testing.T)
 	secondCalls, found := readCalls(secondTx, sharedInvocation)
 	require.True(t, found)
 	require.Zero(t, secondCalls)
-	_, err = firstTx.Exec(ctx, "select public.clear_bidirectional_all_shortest_path_diagnostic_v1($1)", sharedInvocation)
+	_, err = firstTx.Exec(ctx, clearBidirectionalAllShortestPathDiagnosticQuery, sharedInvocation)
 	require.NoError(t, err)
 	_, found = readCalls(firstTx, sharedInvocation)
 	require.False(t, found)
@@ -1482,9 +1605,9 @@ func TestPostgreSQLBidirectionalSPCancellationAndSessionIsolation(t *testing.T) 
 			firstPID, secondPID := first.Conn().PgConn().PID(), second.Conn().PgConn().PID()
 			require.NotEqual(t, firstPID, secondPID)
 			for _, session := range []*pgxpool.Conn{first, second} {
-				_, err = session.Exec(ctx, "select public.ensure_bidirectional_shortest_path_workspace()")
+				_, err = session.Exec(ctx, ensureBidirectionalShortestPathWorkspaceQuery)
 				require.NoError(t, err)
-				_, err = session.Exec(ctx, "select public.ensure_bidirectional_shortest_path_telemetry_workspace()")
+				_, err = session.Exec(ctx, ensureBidirectionalShortestPathTelemetryWorkspaceQuery)
 				require.NoError(t, err)
 			}
 
@@ -1503,7 +1626,7 @@ func TestPostgreSQLBidirectionalSPCancellationAndSessionIsolation(t *testing.T) 
 			}
 			readCalls := func(tx pgx.Tx, invocationID string) (int64, bool) {
 				var raw string
-				err := tx.QueryRow(ctx, "select coalesce(public.read_bidirectional_shortest_path_diagnostic_v1($1)::text, '')", invocationID).Scan(&raw)
+				err := tx.QueryRow(ctx, readBidirectionalShortestPathDiagnosticQuery, invocationID).Scan(&raw)
 				require.NoError(t, err)
 				if raw == "" {
 					return 0, false
@@ -1527,9 +1650,9 @@ func TestPostgreSQLBidirectionalSPCancellationAndSessionIsolation(t *testing.T) 
 			})
 			require.NoError(t, err)
 			invocationID := "sp-same-key-" + scheduler.executor
-			_, err = firstTx.Exec(ctx, "select public.begin_bidirectional_shortest_path_diagnostic_v1($1)", invocationID)
+			_, err = firstTx.Exec(ctx, beginBidirectionalShortestPathDiagnosticQuery, invocationID)
 			require.NoError(t, err)
-			_, err = secondTx.Exec(ctx, "select public.begin_bidirectional_shortest_path_diagnostic_v1($1)", invocationID)
+			_, err = secondTx.Exec(ctx, beginBidirectionalShortestPathDiagnosticQuery, invocationID)
 			require.NoError(t, err)
 			require.Equal(t, records[0].RowCount, drain(firstTx))
 			firstCalls, found := readCalls(firstTx, invocationID)
@@ -1538,7 +1661,7 @@ func TestPostgreSQLBidirectionalSPCancellationAndSessionIsolation(t *testing.T) 
 			secondCalls, found := readCalls(secondTx, invocationID)
 			require.True(t, found)
 			require.Zero(t, secondCalls)
-			_, err = firstTx.Exec(ctx, "select public.clear_bidirectional_shortest_path_diagnostic_v1($1)", invocationID)
+			_, err = firstTx.Exec(ctx, clearBidirectionalShortestPathDiagnosticQuery, invocationID)
 			require.NoError(t, err)
 			_, found = readCalls(firstTx, invocationID)
 			require.False(t, found)
@@ -1553,7 +1676,7 @@ func TestPostgreSQLBidirectionalSPCancellationAndSessionIsolation(t *testing.T) 
 			})
 			require.NoError(t, err)
 			cancelInvocation := "sp-cancelled-" + scheduler.executor
-			_, err = cancelTx.Exec(ctx, "select public.begin_bidirectional_shortest_path_diagnostic_v1($1)", cancelInvocation)
+			_, err = cancelTx.Exec(ctx, beginBidirectionalShortestPathDiagnosticQuery, cancelInvocation)
 			require.NoError(t, err)
 			_, err = cancelTx.Exec(ctx, "set local statement_timeout = '1ms'")
 			require.NoError(t, err)
@@ -1587,13 +1710,13 @@ func TestPostgreSQLBidirectionalSPCancellationAndSessionIsolation(t *testing.T) 
 			_, found = readCalls(reuseTx, cancelInvocation)
 			require.False(t, found, "rolled-back invocation state must not survive")
 			reuseInvocation := "sp-successful-" + scheduler.executor
-			_, err = reuseTx.Exec(ctx, "select public.begin_bidirectional_shortest_path_diagnostic_v1($1)", reuseInvocation)
+			_, err = reuseTx.Exec(ctx, beginBidirectionalShortestPathDiagnosticQuery, reuseInvocation)
 			require.NoError(t, err)
 			require.Equal(t, records[0].RowCount, drain(reuseTx))
 			reuseCalls, found := readCalls(reuseTx, reuseInvocation)
 			require.True(t, found)
 			require.Equal(t, int64(1), reuseCalls)
-			_, err = reuseTx.Exec(ctx, "select public.clear_bidirectional_shortest_path_diagnostic_v1($1)", reuseInvocation)
+			_, err = reuseTx.Exec(ctx, clearBidirectionalShortestPathDiagnosticQuery, reuseInvocation)
 			require.NoError(t, err)
 			require.NoError(t, reuseTx.Commit(ctx))
 			t.Logf("cancelled %s in %s and reused backend PID %d without cross-session state from PID %d", scheduler.executor, cancellationLatency, firstPID, secondPID)

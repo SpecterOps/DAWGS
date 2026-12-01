@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestCompileTextRejectsListSlicing checks rejection of slices in both compiler modes.
 func TestCompileTextRejectsListSlicing(t *testing.T) {
 	for _, optimized := range []bool{true, false} {
 		t.Run(fmt.Sprint(optimized), func(t *testing.T) {
@@ -23,9 +24,9 @@ func TestCompileTextRejectsListSlicing(t *testing.T) {
 			} {
 				t.Run(source, func(t *testing.T) {
 					for range 2 {
-						sql, _, err := manager.compileText(context.Background(), source, map[string]any{"values": []int64{1, 2}, "lo": int64(0), "hi": int64(1)}, 7)
+						compiled, err := manager.compileText(context.Background(), source, map[string]any{"values": []int64{1, 2}, "lo": int64(0), "hi": int64(1)}, 7)
 						require.ErrorContains(t, err, "list slicing is not supported")
-						require.Empty(t, sql)
+						require.Empty(t, compiled.Statement)
 					}
 				})
 			}

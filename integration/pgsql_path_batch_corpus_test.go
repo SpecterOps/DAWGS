@@ -57,16 +57,16 @@ type pathBatchCorpusInventory struct {
 // scalar/node queries in the corpus. It does not claim a live comparison: the
 // full corpus test below supplies that evidence separately.
 func TestPostgreSQLPathBatchCorpusInventory(t *testing.T) {
-	entries, nodes, edges := pathBatchCorpus(t)
+	corpus := pathBatchCorpus(t)
 	mapper := pgutil.NewInMemoryKindMapper()
-	for _, kind := range nodes.Add(edges...) {
+	for _, kind := range corpus.kinds.nodes.Add(corpus.kinds.edges...) {
 		mapper.Put(kind)
 	}
 	var inventory []pathBatchCorpusInventory
 	for _, mode := range []translate.OptimizerMode{translate.OptimizerEnabled, translate.OptimizerDisabled} {
 		pathProjections, eligiblePaths, isolatableColumns := 0, 0, 0
 		excludedPaths := map[string]int{}
-		for _, entry := range entries {
+		for _, entry := range corpus.entries {
 			tc := entry.test
 			record := pathBatchCorpusInventory{
 				Mode:   mode,
@@ -177,15 +177,15 @@ func pathBatchDirectPathProjection(query *cypher.RegularQuery) bool {
 // fallback and reported as candidate successes. Both ordinary case files and
 // every rendered template/metamorphic variant are inventoried.
 func TestPostgreSQLPathBatchCompleteCorpus(t *testing.T) {
-	entries, nodeKinds, edgeKinds := pathBatchCorpus(t)
+	corpus := pathBatchCorpus(t)
 	session := Open(t, Options{
 		RequireDriver:        pg.DriverName,
 		SkipIfNoConnection:   true,
 		SkipIfDriverMismatch: true,
 		GraphName:            "path_batch_corpus",
 		CleanupMode:          CloseOnly,
-		ExtraNodeKinds:       nodeKinds,
-		ExtraEdgeKinds:       edgeKinds,
+		ExtraNodeKinds:       corpus.kinds.nodes,
+		ExtraEdgeKinds:       corpus.kinds.edges,
 	})
 	driver := session.DB.(*pg.Driver)
 	selected, ok := driver.DefaultGraph()
@@ -194,7 +194,7 @@ func TestPostgreSQLPathBatchCompleteCorpus(t *testing.T) {
 		t.Run(string(mode), func(t *testing.T) {
 			compared, rows := 0, 0
 			excluded := map[string]int{}
-			for _, entry := range entries {
+			for _, entry := range corpus.entries {
 				tc := entry.test
 				if parseAssertion(t, tc.Assert).expectQueryError {
 					excluded["expected query error"]++
@@ -257,19 +257,33 @@ func TestPostgreSQLPathBatchCompleteCorpus(t *testing.T) {
 			for _, name := range names {
 				t.Logf("excluded: %d %s", excluded[name], name)
 			}
-			t.Logf("complete path comparisons: %d/%d corpus entries, %d result occurrences, optimizer=%s", compared, len(entries), rows, mode)
+			t.Logf("complete path comparisons: %d/%d corpus entries, %d result occurrences, optimizer=%s", compared, len(corpus.entries), rows, mode)
 		})
 	}
 }
 
+// pathBatchCorpusData keeps the executable cases with their required schema kinds.
+type pathBatchCorpusData struct {
+	// entries contains the cases, including rendered template variants.
+	entries []pathBatchCorpusCase
+
+	// kinds collects the node and relationship kinds needed to load the cases.
+	kinds templateSchemaKinds
+}
+
 // pathBatchCorpus collects ordinary, rendered-template and metamorphic cases for the selected compiler mode.
-func pathBatchCorpus(t *testing.T) ([]pathBatchCorpusCase, graph.Kinds, graph.Kinds) {
+func pathBatchCorpus(t *testing.T) pathBatchCorpusData {
 	t.Helper()
-	templates := loadCypherTemplateFiles(t)
-	nodeKinds, edgeKinds := cypherTemplateKinds(templates)
-	var entries []pathBatchCorpusCase
+	var (
+		templates     = loadCypherTemplateFiles(t)
+		declaredKinds = cypherTemplateKinds(templates)
+
+		entries []pathBatchCorpusCase
+	)
+
 	for _, file := range templates {
 		source := filepath.ToSlash(file.path)
+
 		for _, family := range file.Families {
 			for _, variant := range family.Variants {
 				entries = append(entries, pathBatchCorpusCase{
@@ -286,6 +300,7 @@ func pathBatchCorpus(t *testing.T) ([]pathBatchCorpusCase, graph.Kinds, graph.Ki
 				})
 			}
 		}
+
 		for _, family := range file.Metamorphic {
 			for _, query := range family.Queries {
 				entries = append(entries, pathBatchCorpusCase{
@@ -301,9 +316,11 @@ func pathBatchCorpus(t *testing.T) ([]pathBatchCorpusCase, graph.Kinds, graph.Ki
 			}
 		}
 	}
+
 	paths, err := filepath.Glob("testdata/cases/*.json")
 	require.NoError(t, err)
 	datasets := map[string]*opengraph.Graph{}
+
 	for _, path := range paths {
 		raw, err := os.ReadFile(path)
 		require.NoError(t, err)
@@ -313,6 +330,7 @@ func pathBatchCorpus(t *testing.T) ([]pathBatchCorpusCase, graph.Kinds, graph.Ki
 		if dataset == "" {
 			dataset = "base"
 		}
+
 		fixture, found := datasets[dataset]
 		if !found {
 			input, err := os.Open(datasetPath(dataset))
@@ -327,15 +345,21 @@ func pathBatchCorpus(t *testing.T) ([]pathBatchCorpusCase, graph.Kinds, graph.Ki
 			if tc.Fixture == nil {
 				tc.Fixture = fixture
 			}
+
 			nodes, edges := tc.Fixture.Kinds()
-			nodeKinds, edgeKinds = nodeKinds.Add(nodes...), edgeKinds.Add(edges...)
+			declaredKinds.nodes = declaredKinds.nodes.Add(nodes...)
+			declaredKinds.edges = declaredKinds.edges.Add(edges...)
 			entries = append(entries, pathBatchCorpusCase{
 				source: filepath.ToSlash(path),
 				test:   tc,
 			})
 		}
 	}
-	return entries, nodeKinds, edgeKinds
+
+	return pathBatchCorpusData{
+		entries: entries,
+		kinds:   declaredKinds,
+	}
 }
 
 // TestPostgreSQLPathBatchSemantics checks candidate path hydration against complete values from the production materializer.
@@ -498,15 +522,15 @@ func pathBatchProjectionCandidates(translation translate.Result) []pathBatchProj
 // values from the original multi-column query. Only each path column is
 // replaced in the candidate; this is not a comparison of the other columns.
 func TestPostgreSQLPathBatchProjectedColumns(t *testing.T) {
-	entries, nodes, edges := pathBatchCorpus(t)
+	corpus := pathBatchCorpus(t)
 	session := Open(t, Options{
 		RequireDriver:        pg.DriverName,
 		SkipIfNoConnection:   true,
 		SkipIfDriverMismatch: true,
 		GraphName:            "path_batch_corpus",
 		CleanupMode:          CloseOnly,
-		ExtraNodeKinds:       nodes,
-		ExtraEdgeKinds:       edges,
+		ExtraNodeKinds:       corpus.kinds.nodes,
+		ExtraEdgeKinds:       corpus.kinds.edges,
 	})
 	driver := session.DB.(*pg.Driver)
 	selected, ok := driver.DefaultGraph()
@@ -514,7 +538,7 @@ func TestPostgreSQLPathBatchProjectedColumns(t *testing.T) {
 	for _, mode := range []translate.OptimizerMode{translate.OptimizerEnabled, translate.OptimizerDisabled} {
 		t.Run(string(mode), func(t *testing.T) {
 			queries, columns, rows := 0, 0, 0
-			for _, entry := range entries {
+			for _, entry := range corpus.entries {
 				tc := entry.test
 				if parseAssertion(t, tc.Assert).expectQueryError {
 					continue

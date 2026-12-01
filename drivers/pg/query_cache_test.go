@@ -1,10 +1,13 @@
 package pg
 
 import (
+	"errors"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/specterops/dawgs/cypher/models/cypher"
 	"github.com/specterops/dawgs/cypher/models/pgsql/optimize"
 	"github.com/stretchr/testify/require"
 )
@@ -192,4 +195,156 @@ func BenchmarkCypherParseCache(b *testing.B) {
 			require.True(b, hit)
 		}
 	})
+}
+
+const (
+	// parseCacheWaiterTimeout bounds failure cleanup when a coalesced caller cannot finish.
+	parseCacheWaiterTimeout = 5 * time.Second
+
+	// parseCacheWaiterPoll observes a real pending waiter without relying on parser speed.
+	parseCacheWaiterPoll = time.Millisecond
+)
+
+// parseCacheWaiterOutcome retains the actual coalesced caller's complete return contract.
+type parseCacheWaiterOutcome struct {
+	// parsed is the immutable syntax returned only for successful completion.
+	parsed *cypher.RegularQuery
+
+	// hit identifies successful reuse of an in-flight parse.
+	hit bool
+
+	// err retains the owner's actual parse failure.
+	err error
+}
+
+// TestCypherParseCacheCompletesCoalescedWaitersAfterClose verifies that closure neither strands callers nor hides parse failures.
+func TestCypherParseCacheCompletesCoalescedWaitersAfterClose(t *testing.T) {
+	parseFailure := errors.New("controlled coalesced parse failure")
+	for _, test := range []struct {
+		// name identifies the actual owner completion outcome.
+		name string
+
+		// parseErr is published by the controlled in-flight parse owner.
+		parseErr error
+	}{
+		{
+			name: "successful completion",
+		},
+		{
+			name:     "failed completion",
+			parseErr: parseFailure,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const source = "MATCH (n) WHERE id(n) = $id RETURN n"
+			var (
+				completion sync.Once
+
+				cache = newCypherParseCache(2)
+				shard = cache.shardForQuery(source)
+				call  = &cypherParseCall{
+					done: make(chan struct{}),
+				}
+				outcomes = make(chan parseCacheWaiterOutcome, 1)
+				finished = make(chan struct{})
+			)
+			parsed, err := parseCypher(source)
+			require.NoError(t, err)
+
+			// A controlled pending receipt makes the real waiter's contract independent of parser scheduling.
+			// The existing concurrent-miss test exercises creation and publication by the real parse owner.
+			shard.pending[source] = call
+			publish := func() {
+				completion.Do(func() {
+					shard.lock.Lock()
+					defer shard.lock.Unlock()
+
+					call.parsed, call.err = parsed, test.parseErr
+					delete(shard.pending, source)
+					close(call.done)
+				})
+			}
+			go func() {
+				defer close(finished)
+
+				actual, hit, err := cache.Parse(source)
+				outcomes <- parseCacheWaiterOutcome{
+					parsed: actual,
+					hit:    hit,
+					err:    err,
+				}
+			}()
+			defer func() {
+				publish()
+				select {
+				case <-finished:
+
+				case <-time.After(parseCacheWaiterTimeout):
+					t.Error("coalesced parse waiter did not exit")
+				}
+			}()
+
+			require.Eventually(t, func() bool {
+				return cache.Stats().CoalescedMisses == 1
+			}, parseCacheWaiterTimeout, parseCacheWaiterPoll)
+			cache.Close()
+			require.Equal(t, 1, cache.Stats().Pending)
+			require.Zero(t, cache.Stats().Entries)
+			select {
+			case <-outcomes:
+				t.Fatal("cache closure completed a parse before its owner")
+
+			default:
+			}
+
+			publish()
+			select {
+			case outcome := <-outcomes:
+				if test.parseErr != nil {
+					require.ErrorIs(t, outcome.err, test.parseErr)
+					require.Nil(t, outcome.parsed)
+					require.False(t, outcome.hit)
+				} else {
+					require.NoError(t, outcome.err)
+					require.Same(t, parsed, outcome.parsed)
+					require.True(t, outcome.hit)
+				}
+
+			case <-time.After(parseCacheWaiterTimeout):
+				t.Fatal("owner completion did not release its coalesced waiter")
+			}
+
+			fresh, hit, err := cache.Parse(source)
+			require.NoError(t, err)
+			require.NotSame(t, parsed, fresh)
+			require.False(t, hit)
+			require.Zero(t, cache.Stats().Pending)
+			require.Zero(t, cache.Stats().Entries)
+			require.Equal(t, uint64(1), cache.Stats().Bypasses)
+			require.Equal(t, uint64(1), cache.Stats().CoalescedMisses)
+		})
+	}
+}
+
+// TestCypherParseCacheNilReceiverParsesWithoutRetention preserves the optional-cache fallback and nil-safe lifecycle.
+func TestCypherParseCacheNilReceiverParsesWithoutRetention(t *testing.T) {
+	var cache *cypherParseCache
+
+	first, hit, err := cache.Parse("  MATCH (n) RETURN n  ")
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	require.False(t, hit)
+
+	second, hit, err := cache.Parse("MATCH (n) RETURN n")
+	require.NoError(t, err)
+	require.NotNil(t, second)
+	require.NotSame(t, first, second)
+	require.False(t, hit)
+
+	_, hit, err = cache.Parse("MATCH (")
+	require.Error(t, err)
+	require.False(t, hit)
+	require.Equal(t, ParseCacheStats{}, cache.Stats())
+	cache.Close()
+	require.Equal(t, ParseCacheStats{}, cache.Stats())
 }

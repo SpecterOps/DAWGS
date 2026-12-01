@@ -129,6 +129,7 @@ func buildPreparedNodeLookup(t *testing.T, id graph.ID) preparedRegularQuery {
 	return prepared
 }
 
+// TestCompileRegularQueryCachesBuilderShapeAndRebindsValues checks that warm builder plans rebind the current request.
 func TestCompileRegularQueryCachesBuilderShapeAndRebindsValues(t *testing.T) {
 	setOptimizedTranslationForTest(t, true)
 	manager := NewSchemaManagerWithOptions(nil, 0, DriverOptions{
@@ -137,25 +138,26 @@ func TestCompileRegularQueryCachesBuilderShapeAndRebindsValues(t *testing.T) {
 	first := buildPreparedNodeLookup(t, graph.ID(1))
 	second := buildPreparedNodeLookup(t, graph.ID(2))
 
-	firstSQL, firstBindings, err := manager.compileRegularQuery(context.Background(), first, 7)
+	firstCompiled, err := manager.compileRegularQuery(context.Background(), first, 7)
 	require.NoError(t, err)
-	secondSQL, secondBindings, err := manager.compileRegularQuery(context.Background(), second, 7)
+	secondCompiled, err := manager.compileRegularQuery(context.Background(), second, 7)
 	require.NoError(t, err)
 
-	require.Equal(t, firstSQL, secondSQL)
-	require.NotEqual(t, firstBindings, secondBindings)
+	require.Equal(t, firstCompiled.Statement, secondCompiled.Statement)
+	require.NotEqual(t, firstCompiled.Parameters, secondCompiled.Parameters)
 	require.Equal(t, map[string]any{
 		"pi0": uint64(1),
-	}, firstBindings)
+	}, firstCompiled.Parameters)
 	require.Equal(t, map[string]any{
 		"pi0": uint64(2),
-	}, secondBindings)
+	}, secondCompiled.Parameters)
 	stats := manager.compilationCache.Stats()
 	require.Equal(t, int64(1), stats.Misses)
 	require.Equal(t, int64(1), stats.Hits)
 	require.Equal(t, int64(1), stats.Insertions)
 }
 
+// TestCompileRegularQuerySeparatesLossyFormattedASTs checks that syntax with the same rendered text keeps its typed cache identity.
 func TestCompileRegularQuerySeparatesLossyFormattedASTs(t *testing.T) {
 	for _, mutation := range []bool{false, true} {
 		for _, reverse := range []bool{false, true} {
@@ -178,16 +180,16 @@ func TestCompileRegularQuerySeparatesLossyFormattedASTs(t *testing.T) {
 				}
 				warm := NewSchemaManagerWithOptions(nil, 0, DriverOptions{TranslationCacheEntries: 8})
 				cold := NewSchemaManagerWithOptions(nil, 0, DriverOptions{TranslationCacheEntries: 0})
-				firstSQL, _, err := warm.compileRegularQuery(context.Background(), first, 7)
+				firstCompiled, err := warm.compileRegularQuery(context.Background(), first, 7)
 				require.NoError(t, err)
-				warmSQL, warmBindings, err := warm.compileRegularQuery(context.Background(), second, 7)
+				warmCompiled, err := warm.compileRegularQuery(context.Background(), second, 7)
 				require.NoError(t, err)
-				coldSQL, coldBindings, err := cold.compileRegularQuery(context.Background(), second, 7)
+				coldCompiled, err := cold.compileRegularQuery(context.Background(), second, 7)
 				require.NoError(t, err)
-				require.NotEqual(t, firstSQL, coldSQL, "the ASTs must have distinct SQL semantics")
-				require.Equal(t, coldSQL, warmSQL)
-				require.Equal(t, coldBindings, warmBindings)
-				_, _, err = warm.compileRegularQuery(context.Background(), first, 7)
+				require.NotEqual(t, firstCompiled.Statement, coldCompiled.Statement, "the ASTs must have distinct SQL semantics")
+				require.Equal(t, coldCompiled.Statement, warmCompiled.Statement)
+				require.Equal(t, coldCompiled.Parameters, warmCompiled.Parameters)
+				_, err = warm.compileRegularQuery(context.Background(), first, 7)
 				require.NoError(t, err)
 				require.Equal(t, int64(2), warm.compilationCache.Stats().Misses)
 				require.Equal(t, int64(1), warm.compilationCache.Stats().Hits)
@@ -196,6 +198,7 @@ func TestCompileRegularQuerySeparatesLossyFormattedASTs(t *testing.T) {
 	}
 }
 
+// TestCompileRegularQuerySeparatesTextAndExclusiveKindASTs checks that text and typed exclusive kind filters retain their own SQL.
 func TestCompileRegularQuerySeparatesTextAndExclusiveKindASTs(t *testing.T) {
 	for _, reverse := range []bool{false, true} {
 		t.Run(fmt.Sprint(reverse), func(t *testing.T) {
@@ -207,20 +210,20 @@ func TestCompileRegularQuerySeparatesTextAndExclusiveKindASTs(t *testing.T) {
 			manager := NewSchemaManagerWithOptions(nil, 0, DriverOptions{TranslationCacheEntries: 8})
 			manager.kindCache.merge(map[graph.Kind]int16{kinds[0]: 1, kinds[1]: 2}, 0)
 			compileBuilder := func() string {
-				sql, _, err := manager.compileRegularQuery(context.Background(), prepared, 7)
+				compiled, err := manager.compileRegularQuery(context.Background(), prepared, 7)
 				require.NoError(t, err)
-				require.Contains(t, sql, "@>")
-				require.Contains(t, sql, "array [1, 2]")
-				return sql
+				require.Contains(t, compiled.Statement, "@>")
+				require.Contains(t, compiled.Statement, "array [1, 2]")
+				return compiled.Statement
 			}
 			compileText := func() string {
-				sql, _, err := manager.compileText(context.Background(), prepared.source, nil, 7)
+				compiled, err := manager.compileText(context.Background(), prepared.source, nil, 7)
 				require.NoError(t, err)
 				// Formatting now preserves the exclusive matcher's all-label
 				// semantics; the text parser expresses it as two AND terms.
-				require.Contains(t, sql, " and ")
-				require.NotContains(t, sql, " or ")
-				return sql
+				require.Contains(t, compiled.Statement, " and ")
+				require.NotContains(t, compiled.Statement, " or ")
+				return compiled.Statement
 			}
 			first, second := compileBuilder, compileText
 			if reverse {
@@ -253,6 +256,7 @@ func (s cacheIdentityExternalKind) Is(others ...graph.Kind) bool {
 	return false
 }
 
+// TestCompileRegularQueryUnsupportedIdentityBypassesCache checks that an AST without a supported identity compiles without retention.
 func TestCompileRegularQueryUnsupportedIdentityBypassesCache(t *testing.T) {
 	setOptimizedTranslationForTest(t, true)
 	kind := cacheIdentityExternalKind{name: "A"}
@@ -262,11 +266,11 @@ func TestCompileRegularQueryUnsupportedIdentityBypassesCache(t *testing.T) {
 	require.False(t, prepared.identity.valid)
 	manager := NewSchemaManagerWithOptions(nil, 0, DriverOptions{TranslationCacheEntries: 8})
 	manager.kindCache.merge(map[graph.Kind]int16{kind: 1}, 0)
-	firstSQL, _, err := manager.compileRegularQuery(context.Background(), prepared, 7)
+	firstCompiled, err := manager.compileRegularQuery(context.Background(), prepared, 7)
 	require.NoError(t, err)
-	secondSQL, _, err := manager.compileRegularQuery(context.Background(), prepared, 7)
+	secondCompiled, err := manager.compileRegularQuery(context.Background(), prepared, 7)
 	require.NoError(t, err)
-	require.Equal(t, firstSQL, secondSQL)
+	require.Equal(t, firstCompiled.Statement, secondCompiled.Statement)
 	stats := manager.compilationCache.Stats()
 	require.Equal(t, int64(2), stats.Bypasses)
 	require.Zero(t, stats.Hits)
@@ -299,18 +303,18 @@ func requireWarmBindingsMatchCold(t *testing.T, first, second preparedRegularQue
 		TranslationCacheEntries: 0,
 	})
 
-	firstSQL, firstBindings, err := warmManager.compileRegularQuery(context.Background(), first, 7)
+	firstCompiled, err := warmManager.compileRegularQuery(context.Background(), first, 7)
 	require.NoError(t, err)
-	warmSQL, warmBindings, err := warmManager.compileRegularQuery(context.Background(), second, 7)
+	warmCompiled, err := warmManager.compileRegularQuery(context.Background(), second, 7)
 	require.NoError(t, err)
-	coldSQL, coldBindings, err := coldManager.compileRegularQuery(context.Background(), second, 7)
+	coldCompiled, err := coldManager.compileRegularQuery(context.Background(), second, 7)
 	require.NoError(t, err)
 
 	require.Equal(t, first.source, second.source)
-	require.Equal(t, firstSQL, warmSQL)
-	require.Equal(t, coldSQL, warmSQL)
-	require.Equal(t, coldBindings, warmBindings)
-	require.NotEqual(t, firstBindings, warmBindings, "a cache hit must not retain the first request's values")
+	require.Equal(t, firstCompiled.Statement, warmCompiled.Statement)
+	require.Equal(t, coldCompiled.Statement, warmCompiled.Statement)
+	require.Equal(t, coldCompiled.Parameters, warmCompiled.Parameters)
+	require.NotEqual(t, firstCompiled.Parameters, warmCompiled.Parameters, "a cache hit must not retain the first request's values")
 	require.Equal(t, int64(1), warmManager.compilationCache.Stats().Misses)
 	require.Equal(t, int64(1), warmManager.compilationCache.Stats().Hits)
 }
@@ -502,15 +506,16 @@ func TestPrepareRegularQueryRenamesExplicitAndRepeatedParameterSymbols(t *testin
 	requireWarmBindingsMatchCold(t, first, second)
 }
 
+// TestCompileRegularQueryDisabledCacheDoesNotRetainTranslation checks that a zero-capacity cache retains no builder entries.
 func TestCompileRegularQueryDisabledCacheDoesNotRetainTranslation(t *testing.T) {
 	setOptimizedTranslationForTest(t, true)
 	manager := NewSchemaManagerWithOptions(nil, 0, DriverOptions{
 		TranslationCacheEntries: 0,
 	})
 
-	_, _, err := manager.compileRegularQuery(context.Background(), buildPreparedNodeLookup(t, graph.ID(1)), 7)
+	_, err := manager.compileRegularQuery(context.Background(), buildPreparedNodeLookup(t, graph.ID(1)), 7)
 	require.NoError(t, err)
-	_, _, err = manager.compileRegularQuery(context.Background(), buildPreparedNodeLookup(t, graph.ID(2)), 7)
+	_, err = manager.compileRegularQuery(context.Background(), buildPreparedNodeLookup(t, graph.ID(2)), 7)
 	require.NoError(t, err)
 	stats := manager.compilationCache.Stats()
 	require.Zero(t, stats.Misses)
@@ -518,6 +523,7 @@ func TestCompileRegularQueryDisabledCacheDoesNotRetainTranslation(t *testing.T) 
 	require.Equal(t, int64(2), stats.Bypasses)
 }
 
+// TestCompileRegularQueryUnoptimizedBypassesAndPreservesWarmEntries checks warm builder cache reuse across an optimizer toggle.
 func TestCompileRegularQueryUnoptimizedBypassesAndPreservesWarmEntries(t *testing.T) {
 	setOptimizedTranslationForTest(t, true)
 	manager := NewSchemaManagerWithOptions(nil, 0, DriverOptions{
@@ -525,12 +531,12 @@ func TestCompileRegularQueryUnoptimizedBypassesAndPreservesWarmEntries(t *testin
 	})
 
 	first := buildPreparedNodeLookup(t, graph.ID(1))
-	_, _, err := manager.compileRegularQuery(context.Background(), first, 7)
+	_, err := manager.compileRegularQuery(context.Background(), first, 7)
 	require.NoError(t, err)
 	warmStats := manager.compilationCache.Stats()
 
 	setOptimizedTranslationForTest(t, false)
-	_, _, err = manager.compileRegularQuery(context.Background(), buildPreparedNodeLookup(t, graph.ID(2)), 7)
+	_, err = manager.compileRegularQuery(context.Background(), buildPreparedNodeLookup(t, graph.ID(2)), 7)
 	require.NoError(t, err)
 	disabledStats := manager.compilationCache.Stats()
 	require.Equal(t, warmStats.Hits, disabledStats.Hits)
@@ -540,23 +546,24 @@ func TestCompileRegularQueryUnoptimizedBypassesAndPreservesWarmEntries(t *testin
 	require.Equal(t, warmStats.UnoptimizedCompilations+1, disabledStats.UnoptimizedCompilations)
 
 	setOptimizedTranslationForTest(t, true)
-	_, _, err = manager.compileRegularQuery(context.Background(), buildPreparedNodeLookup(t, graph.ID(3)), 7)
+	_, err = manager.compileRegularQuery(context.Background(), buildPreparedNodeLookup(t, graph.ID(3)), 7)
 	require.NoError(t, err)
 	require.Equal(t, warmStats.Hits+1, manager.compilationCache.Stats().Hits)
 }
 
+// TestCompileTextUnoptimizedBypassesCache checks compiler counters when text translation bypasses caching.
 func TestCompileTextUnoptimizedBypassesCache(t *testing.T) {
 	setOptimizedTranslationForTest(t, true)
 	manager := NewSchemaManagerWithOptions(nil, 0, DriverOptions{
 		TranslationCacheEntries: 2,
 	})
 
-	_, _, err := manager.compileText(context.Background(), "MATCH (n) RETURN n", nil, 7)
+	_, err := manager.compileText(context.Background(), "MATCH (n) RETURN n", nil, 7)
 	require.NoError(t, err)
 	warmStats := manager.compilationCache.Stats()
 
 	setOptimizedTranslationForTest(t, false)
-	_, _, err = manager.compileText(context.Background(), "MATCH (n) RETURN n", nil, 7)
+	_, err = manager.compileText(context.Background(), "MATCH (n) RETURN n", nil, 7)
 	require.NoError(t, err)
 	disabledStats := manager.compilationCache.Stats()
 	require.Equal(t, warmStats.Hits, disabledStats.Hits)
@@ -565,6 +572,8 @@ func TestCompileTextUnoptimizedBypassesCache(t *testing.T) {
 	require.Equal(t, warmStats.UnoptimizedCompilations+1, disabledStats.UnoptimizedCompilations)
 }
 
+// TestCompileRegularQuerySeparatesIntegralFloatAndIntegerLiterals checks
+// that warm queries retain their arithmetic operand types.
 // Integral float literals previously formatted to the same builder text as
 // their integer counterparts (`3.0` degraded to `3`), so cache preparation
 // had to rely on the typed digest alone and the emitted SQL performed
@@ -590,24 +599,24 @@ func TestCompileRegularQuerySeparatesIntegralFloatAndIntegerLiterals(t *testing.
 	warm := NewSchemaManagerWithOptions(nil, 0, DriverOptions{TranslationCacheEntries: 8})
 	cold := NewSchemaManagerWithOptions(nil, 0, DriverOptions{TranslationCacheEntries: 0})
 
-	floatSQL, _, err := warm.compileRegularQuery(context.Background(), floatDivision, 7)
+	floatCompiled, err := warm.compileRegularQuery(context.Background(), floatDivision, 7)
 	require.NoError(t, err)
-	require.Contains(t, floatSQL, "3.0 / 2.0")
+	require.Contains(t, floatCompiled.Statement, "3.0 / 2.0")
 
 	// A warm cache holding the float query must not serve the integer query's
 	// translation, and the integer query must not reuse the float entry.
-	integerSQL, _, err := warm.compileRegularQuery(context.Background(), integerDivision, 7)
+	integerCompiled, err := warm.compileRegularQuery(context.Background(), integerDivision, 7)
 	require.NoError(t, err)
-	require.Contains(t, integerSQL, "3 / 2")
-	require.NotEqual(t, floatSQL, integerSQL)
+	require.Contains(t, integerCompiled.Statement, "3 / 2")
+	require.NotEqual(t, floatCompiled.Statement, integerCompiled.Statement)
 
-	warmFloatSQL, warmFloatBindings, err := warm.compileRegularQuery(context.Background(), floatDivision, 7)
+	warmFloatCompiled, err := warm.compileRegularQuery(context.Background(), floatDivision, 7)
 	require.NoError(t, err)
-	coldFloatSQL, coldFloatBindings, err := cold.compileRegularQuery(context.Background(), floatDivision, 7)
+	coldFloatCompiled, err := cold.compileRegularQuery(context.Background(), floatDivision, 7)
 	require.NoError(t, err)
-	require.Equal(t, coldFloatSQL, warmFloatSQL)
-	require.Empty(t, coldFloatBindings)
-	require.Empty(t, warmFloatBindings)
+	require.Equal(t, coldFloatCompiled.Statement, warmFloatCompiled.Statement)
+	require.Empty(t, coldFloatCompiled.Parameters)
+	require.Empty(t, warmFloatCompiled.Parameters)
 
 	stats := warm.compilationCache.Stats()
 	require.Equal(t, int64(2), stats.Misses)

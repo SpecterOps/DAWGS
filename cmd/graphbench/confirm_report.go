@@ -10,16 +10,23 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math/rand"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
 
 // confirmationReportVersion identifies the JSON schema emitted by confirmation reports.
 const confirmationReportVersion = 4
+
+// legacyTopologyCacheFlag distinguishes captures produced by the retired
+// client-cache runner from captures of SQL on the same binary.
+const legacyTopologyCacheFlag = "postgres-topology-cache"
 
 // ConfirmationOptions selects the paired artifacts, cases, confidence level, and bootstrap seed used for confirmation.
 type ConfirmationOptions struct {
@@ -169,6 +176,14 @@ func buildConfirmationReport(left, right []CaseResult, aa *AAResolutionReport, o
 	}
 	if options.BootstrapCount < 1 {
 		return ConfirmationReport{}, fmt.Errorf("bootstrap count must be positive")
+	}
+	for _, artifact := range []struct {
+		name    string
+		records []CaseResult
+	}{{"left", left}, {"right", right}} {
+		if !consistentTreatmentOptions(artifact.records) {
+			return ConfirmationReport{}, fmt.Errorf("%s artifact has inconsistent treatment options", artifact.name)
+		}
 	}
 	leftSeries, rightSeries := collectWarmSeries(left), collectWarmSeries(right)
 	blockAA := sameExecutable(left, right)
@@ -501,7 +516,7 @@ var (
 	volatilePlanIDs = regexp.MustCompile(`'[0-9]+'::bigint`)
 
 	// volatilePlanLine matches resource and timing summary lines excluded from structural plan-shape hashes.
-	volatilePlanLine = regexp.MustCompile(`^(?:Buffers|Planning Time|Execution Time):`)
+	volatilePlanLine = regexp.MustCompile(`^(?:Buffers|Heap Fetches|Planning(?: Time)?|Execution Time):`)
 )
 
 // postgresPlanShapeSHA256 hashes structural EXPLAIN lines after removing costs, runtime counters, transient IDs, and timing details; confirmation compares plan shape without treating volatile measurements as structural changes.
@@ -574,26 +589,73 @@ func sameExecutable(left, right []CaseResult) bool {
 
 // effectiveTreatmentIdentity derives the stable identity used to compare effective treatment.
 func effectiveTreatmentIdentity(records []CaseResult) string {
-	if len(records) == 0 || records[0].Environment == nil || records[0].Environment.BinarySHA256 == "" {
+	if len(records) == 0 || records[0].Environment == nil || records[0].Environment.BinarySHA256 == "" || !consistentTreatmentOptions(records) {
 		return ""
 	}
-	identity := []string{"binary=" + records[0].Environment.BinarySHA256}
-	for _, argument := range records[0].Environment.Invocation {
-		if strings.Contains(argument, "postgres-force-shortest-executor") ||
-			strings.Contains(argument, "postgres-force-expansion-strategy") ||
-			strings.Contains(argument, "postgres-expansion-orientation") ||
-			strings.Contains(argument, "reference-arm") {
-			identity = append(identity, "option="+argument)
-		}
-	}
+	binary := records[0].Environment.BinarySHA256
+	identity := append([]string{"binary=" + binary}, treatmentOptions(records[0].Environment)...)
 	fingerprints := make([]string, 0, len(records))
 	for _, record := range records {
+		if record.Environment == nil || record.Environment.BinarySHA256 != binary {
+			return ""
+		}
 		fingerprints = append(fingerprints, record.Dataset+"/"+record.Name+"="+record.SQLFingerprint)
 	}
 	sort.Strings(fingerprints)
 	identity = append(identity, fingerprints...)
 	digest := sha256.Sum256([]byte(strings.Join(identity, "\n")))
 	return hex.EncodeToString(digest[:])
+}
+
+// consistentTreatmentOptions checks every record, including rounds of an existing artifact.
+func consistentTreatmentOptions(records []CaseResult) bool {
+	if len(records) == 0 {
+		return true
+	}
+	expected := treatmentOptions(records[0].Environment)
+	for _, record := range records[1:] {
+		if !slices.Equal(expected, treatmentOptions(record.Environment)) {
+			return false
+		}
+	}
+	return true
+}
+
+// treatmentOptions canonicalizes the effective treatment selectors in a recorded invocation.
+func treatmentOptions(environment *RunEnvironment) []string {
+	if environment == nil {
+		return nil
+	}
+
+	options := map[string]string{}
+	for index := 0; index < len(environment.Invocation); index++ {
+		argument := environment.Invocation[index]
+		if argument == "--" {
+			break
+		}
+		option, isFlag := strings.CutPrefix(argument, "-")
+		if !isFlag {
+			continue
+		}
+		name, value, hasValue := strings.Cut(strings.TrimPrefix(option, "-"), "=")
+		switch name {
+		case legacyTopologyCacheFlag, flagPostgresRuntimePool,
+			"postgres-expansion-orientation-shadow", "postgres-expansion-orientation-tournament":
+			if enabled, err := strconv.ParseBool(value); err == nil && !enabled {
+				delete(options, name)
+				continue
+			}
+			options[name] = "option=-" + name
+		case "postgres-force-shortest-executor", "postgres-force-expansion-search", "postgres-force-expansion-strategy",
+			"postgres-expansion-orientation-policy", "postgres-reference-arms":
+			if !hasValue && index+1 < len(environment.Invocation) {
+				index++
+				value = environment.Invocation[index]
+			}
+			options[name] = "option=-" + name + "=" + value
+		}
+	}
+	return slices.Sorted(maps.Values(options))
 }
 
 // writeConfirmationReport emits indented JSON to stdout or atomically replaces the requested output file.

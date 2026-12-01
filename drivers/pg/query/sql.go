@@ -42,6 +42,13 @@ func loadSQL(name string) string {
 	return readFile(path.Join("sql", name))
 }
 
+// BaseSchemaSQL returns the immutable, embedded PostgreSQL base schema.
+// A supplied-session consumer can derive compatible workspace definitions
+// from the same source used during ordinary schema assertion.
+func BaseSchemaSQL() string {
+	return sqlSchemaUp
+}
+
 var (
 	sqlSchemaUp              = loadSQL("schema_up.sql")
 	sqlSchemaDown            = loadSQL("schema_down.sql")

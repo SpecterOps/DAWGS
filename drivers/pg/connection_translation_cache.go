@@ -265,6 +265,9 @@ type connectionState struct {
 	// workspaceReadyGeneration records the schema generation with initialized workspaces.
 	workspaceReadyGeneration uint64
 
+	// readWorkspaceReadyGeneration tracks the complete read-only workspace separately from stable-snapshot setup.
+	readWorkspaceReadyGeneration uint64
+
 	// workspace records setup and reuse activity for the physical connection.
 	workspace TraversalWorkspaceStats
 
@@ -464,15 +467,20 @@ func (s *connectionCacheProvider) RecordSQLGenerationProfile(profile SQLGenerati
 	}
 	s.lock.Lock()
 	defer s.lock.Unlock()
+
 	switch profile.QueryClass {
 	case "shortest_path":
 		s.sqlGeneration.ShortestPath.add(profile)
+
 	case "kind_lookup":
 		s.sqlGeneration.KindLookup.add(profile)
-	case "kind_refresh":
+
+	case sqlGenerationKindRefreshClass:
 		s.sqlGeneration.KindRefresh.add(profile)
+
 	case "kind_register":
 		s.sqlGeneration.KindRegistration.add(profile)
+
 	default:
 		s.sqlGeneration.Other.add(profile)
 	}

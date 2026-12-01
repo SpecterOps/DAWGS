@@ -44,6 +44,10 @@ Normal Cypher reads and eligible
 see [compact all-shortest search](docs/postgresql-driver.md#compact-all-shortest-search)
 for supported shapes and transaction behavior.
 
+Driver authors can reuse PostgreSQL connection, metadata, compilation, and
+batch services with their own SQL execution lifecycle. See the
+[supplied SQL session guide](docs/postgresql-driver.md#supplied-sql-sessions).
+
 To build and run unit tests from a checkout:
 
 ```bash

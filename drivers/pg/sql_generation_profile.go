@@ -2,6 +2,9 @@ package pg
 
 import "time"
 
+// sqlGenerationKindRefreshClass identifies full kind-catalog reads in metadata timing samples.
+const sqlGenerationKindRefreshClass = "kind_refresh"
+
 // SQLGenerationProfile is a query-text-free timing sample for the PostgreSQL
 // Cypher-to-SQL execution boundary. Graph-query durations end once pgx has
 // accepted the query and returned its row stream; server planning and execution are
