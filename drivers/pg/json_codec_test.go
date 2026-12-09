@@ -2,6 +2,7 @@ package pg
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"math"
 	"os"
 	"path/filepath"
@@ -326,4 +327,152 @@ func BenchmarkJSONBPropertyDecoding(b *testing.B) {
 			}
 		})
 	}
+}
+
+// exactJSONDifferentialInputs are documents where decodeExactJSON and unmarshalJSONNumbersCompatible could differ.
+var exactJSONDifferentialInputs = []string{
+	`0`, `-0`, `1`, `-1`, `1.0`, `-0.0`, `1e3`, `1E3`, `1e-3`, `0.1`, `123456789.123456789`,
+	`9223372036854775807`, `-9223372036854775808`, `9223372036854775808`, `-9223372036854775809`,
+	`1e308`, `1e309`, `-1e309`, `1e-400`, `4611686018427387905`, `[4611686018427387905, 4.611686018427387905e18]`,
+	`"text"`, `""`, `"é😀\n\t\"\\\/"`, `"\ud800"`, `"\udc00x"`, "\"\xff\xfe\"", "\"a\x7fb\"",
+	`true`, `false`, `null`, `[]`, `{}`, `[[]]`, `{"a":{}}`, `[null,true,false,1,"x",[2],{"k":3}]`,
+	`{"a":1,"a":2}`, `{"a":{"x":1},"a":{"y":2}}`, `{"a":[1],"a":null}`, "{\"\xff\":1}", `{"":0}`,
+	`{"lastseen": "2026-01-01T00:00:00Z", "objectid": "S-1-5-21", "whencreated": 1681357992, "flag": true}`,
+	" \n\t{\"padded\": 1}\r\n ",
+	``, ` `, `{`, `[1,]`, `{"a" 1}`, `tru`, `01`, `1.`, `.5`, `+1`, `NaN`, `"unterminated`, "\"bad\x01control\"",
+	`42 true`, `42 trailing`, `{} {}`, `[] x`,
+	`{"a": 1e309, "b": 99999999999999999999, "c": {"d": -1e309, "e": 1e400}}`,
+	`{"0":10e000, "0":100000000000000000000, "0": {"0": 10000, "0":1000}}`,
+}
+
+// requireExactJSONMatchesCompatible requires decodeExactJSON to give unmarshalJSONNumbersCompatible's result for
+// data, or to decline data, and unmarshalJSONNumbers to give the original result or error for every untyped target.
+func requireExactJSONMatchesCompatible(t *testing.T, data []byte) {
+	t.Helper()
+
+	var (
+		compatibleValue any
+		compatibleErr   = unmarshalJSONNumbersCompatible(data, &compatibleValue)
+		exactValue, ok  = decodeExactJSON(data)
+	)
+
+	if ok {
+		require.NoError(t, compatibleErr, "decodeExactJSON accepted input encoding/json rejects: %q", data)
+		require.Equal(t, compatibleValue, exactValue, "input %q", data)
+	} else if compatibleErr == nil {
+		// unmarshalJSONNumbers decodes with encoding/json after a decline, so a decline should only happen for input
+		// that fails anyway; otherwise a successful json or jsonb read decodes twice. The one accepted exception is an
+		// object that repeats a name: encoding/json keeps the last value and converts numbers afterwards, so an
+		// out-of-range number that a later value replaces is no error there, while decodeExactJSON declines it.
+		// Repeated names do not occur in stored property maps, and the fallback still gives the same result.
+		repeatsNames := !jsontext.Value(data).IsValid(jsontext.AllowInvalidUTF8(true))
+		require.True(t, repeatsNames, "decodeExactJSON declined input encoding/json accepts: %q", data)
+	}
+
+	var (
+		anyValue           any
+		mapValue           map[string]any
+		listValue          []any
+		compatibleMapValue map[string]any
+		compatibleList     []any
+		anyErr             = unmarshalJSONNumbers(data, &anyValue)
+		mapErr             = unmarshalJSONNumbers(data, &mapValue)
+		listErr            = unmarshalJSONNumbers(data, &listValue)
+		compatibleMapErr   = unmarshalJSONNumbersCompatible(data, &compatibleMapValue)
+		compatibleListErr  = unmarshalJSONNumbersCompatible(data, &compatibleList)
+	)
+
+	requireSameResult(t, data, compatibleValue, compatibleErr, anyValue, anyErr)
+	requireSameResult(t, data, compatibleMapValue, compatibleMapErr, mapValue, mapErr)
+	requireSameResult(t, data, compatibleList, compatibleListErr, listValue, listErr)
+
+	// A decoded document that does not fit a map or slice destination also falls back to encoding/json, which must
+	// then fail as well.
+	if ok {
+		switch exactValue.(type) {
+		case map[string]any:
+			require.Error(t, compatibleListErr, "object decoded into a slice: %q", data)
+		case []any:
+			require.Error(t, compatibleMapErr, "array decoded into a map: %q", data)
+		case nil:
+		default:
+			require.Error(t, compatibleMapErr, "scalar decoded into a map: %q", data)
+			require.Error(t, compatibleListErr, "scalar decoded into a slice: %q", data)
+		}
+	}
+}
+
+// requireSameResult requires actual and actualErr to match the expected result for data: the same error text when
+// expectedErr is set, and otherwise no error and an equal value.
+func requireSameResult[T any](t *testing.T, data []byte, expected T, expectedErr error, actual T, actualErr error) {
+	t.Helper()
+
+	if expectedErr != nil {
+		require.Error(t, actualErr, "input %q", data)
+		require.Equal(t, expectedErr.Error(), actualErr.Error(), "input %q", data)
+		return
+	}
+
+	require.NoError(t, actualErr, "input %q", data)
+	require.Equal(t, expected, actual, "input %q", data)
+}
+
+// TestDecodeExactJSONMatchesCompatible checks the single-pass decoder against the original encoding/json decoder for
+// the differential inputs and every property fixture, and requires every fixture to decode on the single-pass path.
+func TestDecodeExactJSONMatchesCompatible(t *testing.T) {
+	for _, input := range exactJSONDifferentialInputs {
+		requireExactJSONMatchesCompatible(t, []byte(input))
+	}
+
+	for _, document := range loadJSONBPropertyFixtures(t) {
+		requireExactJSONMatchesCompatible(t, document.data)
+
+		_, decoded := decodeExactJSON(document.data)
+		require.True(t, decoded, "fixture %s must decode on the single-pass path", document.name)
+	}
+}
+
+// FuzzDecodeExactJSONMatchesCompatible checks the single-pass decoder against the original encoding/json decoder for
+// arbitrary input, seeded with the differential inputs.
+func FuzzDecodeExactJSONMatchesCompatible(f *testing.F) {
+	for _, input := range exactJSONDifferentialInputs {
+		f.Add([]byte(input))
+	}
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		requireExactJSONMatchesCompatible(t, data)
+	})
+}
+
+// TestUnmarshalJSONNumbersMergesIntoExistingMap checks that decoding an object into a non-nil map adds and replaces
+// members as encoding/json does, and that null sets the map to nil.
+func TestUnmarshalJSONNumbersMergesIntoExistingMap(t *testing.T) {
+	var (
+		properties = map[string]any{"kept": "value", "replaced": int64(1)}
+		compatible = map[string]any{"kept": "value", "replaced": int64(1)}
+		document   = []byte(`{"replaced": 2, "added": [3]}`)
+	)
+
+	require.NoError(t, unmarshalJSONNumbers(document, &properties))
+	require.NoError(t, unmarshalJSONNumbersCompatible(document, &compatible))
+	require.Equal(t, compatible, properties)
+	require.Equal(t, map[string]any{"kept": "value", "replaced": int64(2), "added": []any{int64(3)}}, properties)
+
+	require.NoError(t, unmarshalJSONNumbers([]byte(`null`), &properties))
+	require.Nil(t, properties)
+}
+
+// TestDecodeExactJSONDoesNotAliasInput checks that decoded strings are copies, so changing the input afterwards does
+// not change the decoded value.
+func TestDecodeExactJSONDoesNotAliasInput(t *testing.T) {
+	var document = []byte(`{"name": "node", "kinds": ["Base"]}`)
+
+	value, decoded := decodeExactJSON(document)
+	require.True(t, decoded)
+
+	for index := range document {
+		document[index] = 'x'
+	}
+
+	require.Equal(t, map[string]any{"name": "node", "kinds": []any{"Base"}}, value)
 }

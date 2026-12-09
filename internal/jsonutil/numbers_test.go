@@ -109,3 +109,51 @@ func TestNormalizeNumbersRejectsUnsupportedRanges(t *testing.T) {
 		require.ErrorContains(t, err, `property "outer": index 0: property "inner": JSON`)
 	}
 }
+
+// TestNormalizeNumbersReportsLeastFailingKey checks that an object with several out-of-range numbers always reports
+// the same property, whatever the map iteration order.
+func TestNormalizeNumbersReportsLeastFailingKey(t *testing.T) {
+	for range 64 {
+		_, err := NormalizeNumbers(map[string]any{
+			"a": json.Number("1"),
+			"b": map[string]any{"y": json.Number("1e309"), "x": json.Number("99999999999999999999")},
+			"c": json.Number("-1e309"),
+			"d": json.Number("1e400"),
+		})
+		require.EqualError(t, err, `property "b": property "x": JSON integer outside signed 64-bit range: strconv.ParseInt: parsing "99999999999999999999": value out of range`)
+	}
+}
+
+// TestIsIntegerNumber checks that only number tokens without a fraction or an exponent are integers.
+func TestIsIntegerNumber(t *testing.T) {
+	for _, testCase := range []struct {
+		// text is the JSON number token.
+		text string
+
+		// isInteger is whether text is written as an integer.
+		isInteger bool
+	}{
+		{
+			text:      "0",
+			isInteger: true,
+		},
+		{
+			text:      "-9223372036854775809",
+			isInteger: true,
+		},
+		{
+			text:      "1.0",
+			isInteger: false,
+		},
+		{
+			text:      "1e3",
+			isInteger: false,
+		},
+		{
+			text:      "1E-3",
+			isInteger: false,
+		},
+	} {
+		require.Equal(t, testCase.isInteger, IsIntegerNumber(testCase.text), testCase.text)
+	}
+}
