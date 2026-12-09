@@ -3,6 +3,9 @@ package pg
 import (
 	"encoding/json"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -131,5 +134,196 @@ func BenchmarkJSONNumberDecoding(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+const (
+	// jsonbPropertyFixturesPath names the file of jsonb property fixtures, relative to the package directory.
+	jsonbPropertyFixturesPath = "testdata/jsonb_properties.txt"
+
+	// jsonbSamplesPathEnv names the environment variable that points the property benchmarks at a file of jsonb
+	// documents, one per line, taken from a real graph.
+	jsonbSamplesPathEnv = "DAWGS_JSONB_SAMPLES"
+)
+
+// jsonbPropertyDocument is one jsonb document used to benchmark property decoding.
+type jsonbPropertyDocument struct {
+	// name identifies the document's node or edge shape in benchmark output.
+	name string
+
+	// data is the document as PostgreSQL returns jsonb text.
+	data []byte
+}
+
+// jsonbDocumentSet is a group of jsonb documents that BenchmarkJSONBPropertyDecoding decodes together in each op.
+type jsonbDocumentSet struct {
+	// name identifies the document set in benchmark output.
+	name string
+
+	// documents are decoded in order once per op.
+	documents [][]byte
+}
+
+// loadJSONBPropertyFixtures reads testdata/jsonb_properties.txt. Each line holds a name and a jsonb document
+// separated by a tab. The documents have the keys, value types and string lengths of BloodHound node and edge
+// property maps, with synthetic values, rendered as PostgreSQL returns jsonb text: keys ordered by length then
+// bytes, ": " and ", " separators, and numbers in plain decimal notation.
+func loadJSONBPropertyFixtures(tb testing.TB) []jsonbPropertyDocument {
+	tb.Helper()
+
+	var documents []jsonbPropertyDocument
+
+	content, err := os.ReadFile(filepath.FromSlash(jsonbPropertyFixturesPath))
+	require.NoError(tb, err)
+
+	for _, line := range strings.Split(string(content), "\n") {
+		// A checkout with CRLF line endings leaves a carriage return on each line.
+		if line = strings.TrimSuffix(line, "\r"); line == "" {
+			continue
+		}
+
+		name, data, found := strings.Cut(line, "\t")
+		require.True(tb, found, "fixture line without a tab: %q", line)
+
+		documents = append(documents, jsonbPropertyDocument{
+			name: name,
+			data: []byte(data),
+		})
+	}
+
+	return documents
+}
+
+// loadJSONBPropertySamples reads the file named by DAWGS_JSONB_SAMPLES, one jsonb document per line, or returns
+// nil when it is unset. See docs/testing.md for producing the file from a database.
+func loadJSONBPropertySamples(tb testing.TB) [][]byte {
+	tb.Helper()
+
+	var (
+		samplesPath = os.Getenv(jsonbSamplesPathEnv)
+		samples     [][]byte
+	)
+
+	if samplesPath == "" {
+		return nil
+	}
+
+	content, err := os.ReadFile(samplesPath)
+	require.NoError(tb, err)
+
+	for _, line := range strings.Split(string(content), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			samples = append(samples, []byte(line))
+		}
+	}
+
+	require.NotEmpty(tb, samples, "%s file %s has no documents", jsonbSamplesPathEnv, samplesPath)
+	return samples
+}
+
+// TestJSONBPropertyFixturesDecode checks that every property fixture has a unique name and decodes to a non-empty
+// property map whose numbers are exact int64 values, so the decoding benchmarks measure realistic documents.
+func TestJSONBPropertyFixturesDecode(t *testing.T) {
+	var (
+		documents = loadJSONBPropertyFixtures(t)
+		integers  int
+		decimals  int
+		seenNames = map[string]struct{}{}
+	)
+
+	require.NotEmpty(t, documents)
+
+	for _, document := range documents {
+		var properties map[string]any
+
+		require.NoError(t, unmarshalJSONNumbers(document.data, &properties), document.name)
+		require.NotEmpty(t, properties, document.name)
+
+		if _, duplicate := seenNames[document.name]; duplicate {
+			t.Fatalf("duplicate fixture name %s", document.name)
+		}
+
+		seenNames[document.name] = struct{}{}
+
+		for _, value := range properties {
+			switch value.(type) {
+			case int64:
+				integers++
+			case float64:
+				decimals++
+			case json.Number:
+				t.Fatalf("%s: json.Number left in decoded properties", document.name)
+			}
+		}
+	}
+
+	// The fixtures must exercise exact integers, which PostgreSQL property maps carry for timestamps and flags.
+	require.Positive(t, integers)
+	require.Zero(t, decimals, "update this assertion if fixtures gain fractional numbers")
+}
+
+// BenchmarkJSONBPropertyDecoding decodes property maps shaped like BloodHound nodes and edges, as PostgreSQL returns
+// them, into the targets the driver uses: map[string]any for node and edge composites, and any for raw JSON result
+// columns. The all case decodes every fixture per op. Set DAWGS_JSONB_SAMPLES to a file of jsonb documents, one per
+// line, to add them as the samples case.
+func BenchmarkJSONBPropertyDecoding(b *testing.B) {
+	var (
+		documents = loadJSONBPropertyFixtures(b)
+		samples   = loadJSONBPropertySamples(b)
+		sets      = make([]jsonbDocumentSet, 0, len(documents)+2)
+		allSet    = jsonbDocumentSet{
+			name: "all",
+		}
+	)
+
+	for _, document := range documents {
+		sets = append(sets, jsonbDocumentSet{
+			name:      document.name,
+			documents: [][]byte{document.data},
+		})
+		allSet.documents = append(allSet.documents, document.data)
+	}
+
+	sets = append(sets, allSet)
+
+	if samples != nil {
+		sets = append(sets, jsonbDocumentSet{
+			name:      "samples",
+			documents: samples,
+		})
+	}
+
+	for _, set := range sets {
+		var totalBytes int64
+
+		for _, document := range set.documents {
+			totalBytes += int64(len(document))
+		}
+
+		b.Run(set.name+"/map", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(totalBytes)
+			for b.Loop() {
+				for _, document := range set.documents {
+					var properties map[string]any
+					if err := unmarshalJSONNumbers(document, &properties); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
+
+		b.Run(set.name+"/any", func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(totalBytes)
+			for b.Loop() {
+				for _, document := range set.documents {
+					var value any
+					if err := unmarshalJSONNumbers(document, &value); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
 	}
 }
