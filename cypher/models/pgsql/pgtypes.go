@@ -451,11 +451,12 @@ func NegotiateValue(value any) (any, error) {
 	case []graph.ID:
 		return graph.IDsToUint64Slice(typedValue), nil
 
+	// Query parameters keep sorted map keys so that the same query always binds the same bytes.
 	case map[string]any:
-		return MapStringAnyToJSONB(typedValue)
+		return mapStringAnyToJSONBDeterministic(typedValue)
 
 	case *graph.Properties:
-		return PropertiesToJSONB(typedValue)
+		return mapStringAnyToJSONBDeterministic(typedValue.MapOrEmpty())
 
 	default:
 		return value, nil

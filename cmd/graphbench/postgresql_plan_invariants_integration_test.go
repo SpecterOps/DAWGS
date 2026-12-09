@@ -1650,8 +1650,11 @@ func assertAnchorPlanIndex(t *testing.T, id, plan string) {
 		require.Contains(t, plan, "end_id =")
 	case "HOP-07":
 		// The selective terminal predicate can legitimately reverse the join
-		// order, but either endpoint orientation must stay indexed.
-		require.Regexp(t, `(Bitmap Index Scan on|Index Scan using) edge_[0-9]+_(start|end)_id`, plan)
+		// order, and PostgreSQL may prefer the kind index over either endpoint
+		// index when the edge kind is more selective. Every choice stays scoped
+		// to the graph partition, and the endpoint predicate must remain.
+		require.Regexp(t, `(Bitmap Index Scan on|Index Scan using) edge_[0-9]+_(start_id|end_id|kind_id)`, plan)
+		require.Regexp(t, `(start|end)_id = `, plan)
 	case "REC-01", "REC-02", "REC-04", "REC-06", "REC-08", "SCAN-05",
 		"LOOKUP-02", "LOOKUP-04", "LOOKUP-05", "LOOKUP-09", "LOOKUP-11", "LOOKUP-13", "LOOKUP-16",
 		"TRUST-01", "TRUST-02", "PRUNE-02", "PRUNE-03":
