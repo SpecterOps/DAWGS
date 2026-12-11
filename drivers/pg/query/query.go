@@ -10,21 +10,40 @@ import (
 	"github.com/specterops/dawgs/graph"
 )
 
-type Query struct {
-	tx graph.Transaction
+// Executor supplies the only transaction operation required by metadata queries.
+// The caller retains SQL, guard, result, and commit ownership.
+type Executor interface {
+	// Raw executes trusted internal SQL in the caller's current session.
+	Raw(string, map[string]any) graph.Result
 }
 
+// Query builds PostgreSQL metadata operations over caller-supplied execution.
+type Query struct {
+	// tx retains the supplied executor without constructing a graph transaction.
+	tx Executor
+}
+
+// On binds metadata operations to a graph transaction without acquiring resources.
 func On(tx graph.Transaction) Query {
+	return OnExecutor(tx)
+}
+
+// OnExecutor binds metadata operations to independent execution without a graph transaction.
+func OnExecutor(tx Executor) Query {
 	return Query{
 		tx: tx,
 	}
 }
 
-func (s Query) exec(statement string, args map[string]any) error {
+// exec drains trusted metadata commands before reporting their terminal SQL error.
+func (s Query) exec(statement string, args map[string]any) (commandErr error) {
 	result := s.tx.Raw(statement, args)
-	defer result.Close()
+	defer func() {
+		result.Close()
+		commandErr = result.Error()
+	}()
 
-	return result.Error()
+	return nil
 }
 
 func (s Query) describeGraphPartition(name string) (model.GraphPartition, error) {

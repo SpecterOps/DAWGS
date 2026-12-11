@@ -8,7 +8,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "scalar_int": 1, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 1, "path_materialization_required": false},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 1, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "distance", "depth-1", "fanout-1"]
     },
@@ -20,7 +20,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 1, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 1, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "depth-1", "fanout-1"]
     },
@@ -32,7 +32,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-start"},
       "expected": {"row_count": 1, "result_kind": "path_set", "path_rows": [{"nodes": ["sp-start"], "relationship_kinds": []}]},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 0, "max_depth": 1, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 0, "max_depth": 1, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "zero-depth", "depth-0", "fanout-1"]
     },
@@ -44,7 +44,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "scalar_int": 2, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": false},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "distance", "depth-2", "fanout-16"]
     },
@@ -56,7 +56,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "depth-2", "fanout-16"]
     },
@@ -68,7 +68,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "scalar_int": 4, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": false},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "distance", "depth-4", "fanout-128"]
     },
@@ -80,7 +80,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "depth-4", "fanout-128"]
     },
@@ -92,7 +92,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "scalar_int": 8, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 8, "path_materialization_required": false},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 8, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "distance", "inbound", "depth-8", "fanout-1"]
     },
@@ -104,7 +104,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 8, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 8, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "inbound", "depth-8", "fanout-1"]
     },
@@ -116,7 +116,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 8, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 8, "path_materialization_required": true},
       "candidate_modes": ["neo4j"],
       "unsupported_modes": {"postgres_sql": "the PostgreSQL translator does not support directionless variable-length expansion"},
       "tags": ["generated", "normal-tier", "path", "directionless", "depth-8", "fanout-128"]
@@ -129,7 +129,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "scalar_int": 16, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 16, "path_materialization_required": false},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 16, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "distance", "depth-16", "fanout-16"]
     },
@@ -141,7 +141,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 16, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 16, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "depth-16", "fanout-16"]
     },
@@ -153,7 +153,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-disconnected"},
       "expected": {"row_count": 0},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": false},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "disconnected", "depth-4", "fanout-128"]
     },
@@ -165,7 +165,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-disconnected"},
       "expected": {"row_count": 0, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "disconnected", "depth-4", "fanout-128"]
     },
@@ -177,7 +177,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-cycle-b"},
       "expected": {"row_count": 1, "scalar_int": 2, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": false},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "distance", "cycle", "depth-2", "fanout-16"]
     },
@@ -189,7 +189,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-cycle-b"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "cycle", "depth-2", "fanout-16"]
     },
@@ -201,7 +201,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-parallel-end"},
       "expected": {"row_count": 1, "scalar_int": 1, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse", "TypedTraverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": false},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse", "TypedTraverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "distance", "parallel-edges", "depth-1", "fanout-16"]
     },
@@ -213,7 +213,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-parallel-end"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse", "TypedTraverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse", "TypedTraverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "parallel-edges", "depth-1", "fanout-16"]
     },
@@ -225,7 +225,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-self-loop-exit"},
       "expected": {"row_count": 1, "scalar_int": 2, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": false},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "distance", "self-loop", "depth-2", "fanout-16"]
     },
@@ -237,7 +237,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-self-loop-exit"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 4, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "path", "self-loop", "depth-2", "fanout-16"]
     },
@@ -249,7 +249,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "scalar_int": 32, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 32, "path_materialization_required": false},
+      "shape": {"fixture_tier": "envelope", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 32, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "envelope-tier", "distance", "depth-32", "fanout-512"]
     },
@@ -261,7 +261,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 32, "path_materialization_required": true},
+      "shape": {"fixture_tier": "envelope", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 32, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "envelope-tier", "path", "depth-32", "fanout-512"]
     },
@@ -273,7 +273,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "scalar_int": 64, "result_kind": "scalar"},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 64, "path_materialization_required": false},
+      "shape": {"fixture_tier": "envelope", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 64, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "envelope-tier", "distance", "depth-64", "fanout-1000"]
     },
@@ -285,7 +285,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-end"},
       "expected": {"row_count": 1, "result_kind": "path_set"},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 64, "path_materialization_required": true},
+      "shape": {"fixture_tier": "envelope", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 64, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "envelope-tier", "path", "depth-64", "fanout-1000"]
     },
@@ -297,7 +297,7 @@
       "node_params": {"start_id": "sp-start", "end_id": "sp-disconnected"},
       "expected": {"row_count": 0},
       "observes": {"paths": false, "nodes": false, "relationships": false, "properties": false},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 64, "path_materialization_required": false},
+      "shape": {"fixture_tier": "envelope", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse"], "min_depth": 1, "max_depth": 64, "path_materialization_required": false},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "envelope-tier", "distance", "disconnected", "depth-64", "fanout-1000"]
     },
@@ -312,7 +312,7 @@
         {"nodes": ["sp-start", "sp-diamond-right", "sp-diamond-end"], "relationship_kinds": ["Traverse", "TypedTraverse"]}
       ]},
       "observes": {"paths": true, "nodes": true, "relationships": true, "properties": true},
-      "shape": {"root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse", "TypedTraverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": true},
+      "shape": {"fixture_tier": "normal", "root_predicate": "bound_id", "terminal_predicate": "bound_id", "edge_kinds": ["Traverse", "TypedTraverse"], "min_depth": 1, "max_depth": 2, "path_materialization_required": true},
       "candidate_modes": ["postgres_sql", "neo4j"],
       "tags": ["generated", "normal-tier", "all-shortest", "diamond", "ties"]
     }

@@ -164,6 +164,7 @@ func TestKindCacheExternalRegistrationSignalsLaterRefresh(t *testing.T) {
 	}
 }
 
+// TestKindCacheRefreshDefersActiveTransactionAndRetainsFailures checks refresh ordering and retry behavior on a leased PostgreSQL session.
 func TestKindCacheRefreshDefersActiveTransactionAndRetainsFailures(t *testing.T) {
 	driver := newV2IntegrationDriver(t, 1, 8, nil)
 	setUpV2IntegrationGraph(t, driver)
@@ -185,7 +186,12 @@ func TestKindCacheRefreshDefersActiveTransactionAndRetainsFailures(t *testing.T)
 	require.NoError(t, err)
 	defer conn.Exec(ctx, "drop table pg_temp.kind")
 	wrapper := &transaction{ctx: ctx, conn: conn, schemaManager: driver.SchemaManager, queryExecMode: pgx.QueryExecModeCacheStatement}
-	wrapper.kindMapper = &transactionKindMapper{tx: wrapper, snapshot: driver.kindCache.current.Load()}
+	wrapper.kindMapper = &transactionKindMapper{
+		source: metadataTransaction{
+			transaction: wrapper,
+		},
+		snapshot: driver.kindCache.current.Load(),
+	}
 	before := driver.kindCache.current.Load()
 	require.Error(t, wrapper.serviceKinds())
 	require.Same(t, before, driver.kindCache.current.Load())
@@ -196,6 +202,7 @@ func TestKindCacheRefreshDefersActiveTransactionAndRetainsFailures(t *testing.T)
 	require.False(t, driver.kindCache.pending())
 }
 
+// TestKindCacheDeletionInvalidatesBothTranslationLayers checks that deleting a catalog mapping invalidates cached statements and kind lookups.
 func TestKindCacheDeletionInvalidatesBothTranslationLayers(t *testing.T) {
 	for _, automatic := range []bool{false, true} {
 		t.Run(fmt.Sprintf("automatic=%t", automatic), func(t *testing.T) {
@@ -207,7 +214,7 @@ func TestKindCacheDeletionInvalidatesBothTranslationLayers(t *testing.T) {
 			require.NoError(t, err)
 			source := fmt.Sprintf("MATCH (n:%s) RETURN count(n)", fresh)
 			target, _ := driver.DefaultGraph()
-			_, _, err = driver.compileText(ctx, source, nil, target.ID)
+			_, err = driver.compileText(ctx, source, nil, target.ID)
 			require.NoError(t, err)
 			require.NoError(t, driver.ReadTransaction(ctx, func(tx graph.Transaction) error {
 				r := tx.Query(source, nil)

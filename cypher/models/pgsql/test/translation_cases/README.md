@@ -185,6 +185,11 @@ SET/CREATE without RETURN. Same-type tests extract entity identity; cross-type
 tests preserve null and empty-list semantics without comparing numeric IDs.
 Direct aggregate entity-expression controls preserve their grouping scope.
 
+`unknown_kinds.sql` also checks that a bound inbound shortest-path executor
+receives an explicitly empty kind match rather than a wildcard. Shared
+`topology_fallback_shapes` templates check live fallback semantics and
+parameterized pagination through read and mutation boundaries.
+
 `to_integer.sql` covers truncation toward zero for numeric literals, native float
 UNWIND bindings, WITH scalars, node/relationship properties, mutation filters,
 SET and CREATE without RETURN. Exact integer, integer-string and null controls retain their existing

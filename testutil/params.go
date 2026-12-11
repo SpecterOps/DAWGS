@@ -21,7 +21,10 @@ package testutil
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"time"
+
+	"github.com/specterops/dawgs/internal/jsonutil"
 )
 
 const (
@@ -54,9 +57,20 @@ var corpusDatetimeLocation = time.FixedZone("Offset", 0)
 //	{"$type": "string_list", "prefix": "missing", "count": 1000, "include": ["target-id"]}
 //
 // Tagged values may also appear in nested maps and lists.
+// Exact signed integers use {"$type":"integer","value":"9223372036854775807"}
+// so integer-only parameters do not pass through JSON's float64 conversion.
 // Datetimes are canonical UTC instants with a numeric offset. This keeps shared
 // corpus assertions independent of backend timezone-name ordering.
 type Params map[string]any
+
+// NormalizeJSONParameterNumbers converts json.Number values in a query binding
+// map decoded with UseNumber. Integer tokens must fit int64. Decimal and
+// exponent tokens use float64. Discard the bindings on error because nested
+// maps and lists are updated in place.
+func NormalizeJSONParameterNumbers(bindings map[string]any) error {
+	_, err := jsonutil.NormalizeNumbers(bindings)
+	return err
+}
 
 // UnmarshalJSON decodes plain JSON parameters and expands supported tagged
 // values recursively.
@@ -126,6 +140,17 @@ func convertTaggedValue(rawType any, tagged map[string]any) (any, error) {
 	}
 
 	switch typeName {
+	case "integer":
+		value, ok := tagged[valueKey].(string)
+		if !ok || len(tagged) != 2 {
+			return nil, fmt.Errorf("integer must contain only %q and a decimal string %q", typeKey, valueKey)
+		}
+		integer, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("parse integer parameter: %w", err)
+		}
+		return integer, nil
+
 	case "datetime":
 		rawValue, found := tagged[valueKey]
 		if !found {

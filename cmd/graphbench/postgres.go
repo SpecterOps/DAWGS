@@ -268,11 +268,11 @@ func (s *postgresSQLRunner) productionOptions(cypherQuery string) (translate.Pro
 
 // newPostgresSQLRunner opens a PostgreSQL benchmark runner for managed-fixture execution.
 func newPostgresSQLRunner(ctx context.Context, datasetDir, connection string, corpus ScaleCorpus, poolSize, round int, concurrency []int, references bool, referenceArms []string, forceShortest, forceExpansion string) (*postgresSQLRunner, error) {
-	return newPostgresSQLRunnerWithExistingGraph(ctx, datasetDir, connection, corpus, poolSize, round, concurrency, references, referenceArms, forceShortest, forceExpansion, nil)
+	return newPostgresSQLRunnerWithExistingGraph(ctx, datasetDir, connection, corpus, poolSize, round, concurrency, references, referenceArms, forceShortest, forceExpansion, false, nil)
 }
 
 // newPostgresSQLRunnerWithExistingGraph opens a PostgreSQL benchmark runner with optional live-graph state.
-func newPostgresSQLRunnerWithExistingGraph(ctx context.Context, datasetDir, connection string, corpus ScaleCorpus, poolSize, round int, concurrency []int, references bool, referenceArms []string, forceShortest, forceExpansion string, existing *existingGraphRunnerOptions) (*postgresSQLRunner, error) {
+func newPostgresSQLRunnerWithExistingGraph(ctx context.Context, datasetDir, connection string, corpus ScaleCorpus, poolSize, round int, concurrency []int, references bool, referenceArms []string, forceShortest, forceExpansion string, runtimePool bool, existing *existingGraphRunnerOptions) (*postgresSQLRunner, error) {
 	poolCfg, err := pgxpool.ParseConfig(connection)
 	if err != nil {
 		return nil, fmt.Errorf("parse PostgreSQL pool configuration: %w", err)
@@ -288,12 +288,24 @@ func newPostgresSQLRunnerWithExistingGraph(ctx context.Context, datasetDir, conn
 		}
 		poolCfg.ConnConfig.RuntimeParams["default_transaction_isolation"] = "repeatable read"
 	}
-	// pg.NewPool applies the production driver's fixed 5/50 pool sizing. The
-	// benchmark must preserve the requested size so a size-one run can prove
-	// that all samples in a case used the same physical session.
-	poolCfg.AfterConnect = pg.AfterPooledConnectionEstablished
-	poolCfg.AfterRelease = pg.AfterPooledConnectionRelease
-	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+	var pool *pgxpool.Pool
+	if runtimePool {
+		// Keep the production translation cache defaults and pin the physical
+		// pool to the requested size for first-call and steady-state samples.
+		runtimeConfig := pg.DefaultRuntimeConfig()
+		runtimeConfig.Pool = &pg.PoolConfig{
+			MinConnections: int32(poolSize),
+			MaxConnections: int32(poolSize),
+		}
+		pool, err = pg.NewPoolWithRuntimeConfig(ctx, poolCfg, runtimeConfig)
+	} else {
+		// pg.NewPool applies the production driver's fixed 5/50 pool sizing. The
+		// benchmark must preserve the requested size so a size-one run can prove
+		// that all samples in a case used the same physical session.
+		poolCfg.AfterConnect = pg.AfterPooledConnectionEstablished
+		poolCfg.AfterRelease = pg.AfterPooledConnectionRelease
+		pool, err = pgxpool.NewWithConfig(ctx, poolCfg)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create PostgreSQL pool: %w", err)
 	}
@@ -920,8 +932,10 @@ func (s *postgresSQLRunner) runCase(ctx context.Context, warmupIterations, itera
 	record.SQL = explain.SQL
 	record.SQLFingerprint = sqlFingerprint(explain.SQL)
 	postgresEnvironment := s.environment
-	if len(s.readTransactionOptions()) > 0 {
-		postgresEnvironment.TransactionIsolation = "repeatable read"
+	var rawIsolation []pgx.TxIsoLevel
+	if explain.ReadIsolation != "" {
+		postgresEnvironment.TransactionIsolation = string(explain.ReadIsolation)
+		rawIsolation = []pgx.TxIsoLevel{explain.ReadIsolation}
 	}
 	record.PostgresEnvironment = &postgresEnvironment
 	record.PostgresPlan = explain.Plan
@@ -943,10 +957,6 @@ func (s *postgresSQLRunner) runCase(ctx context.Context, warmupIterations, itera
 		record.FallbackReason = strings.Join(fallbackReasons, ",")
 	}
 	if s.suffixRouteComponentClosure && testCase.WriteScenario == nil {
-		var rawIsolation []pgx.TxIsoLevel
-		if len(s.readTransactionOptions()) > 0 {
-			rawIsolation = []pgx.TxIsoLevel{pgx.RepeatableRead}
-		}
 		waterfall, err := measureCompileWaterfall(ctx, testCase.Cypher, params, s.pgDriver.KindMapper(), s.graphID, iterations, s.toolOptions)
 		if err != nil {
 			record.Status = StatusError
@@ -997,10 +1007,6 @@ func (s *postgresSQLRunner) runCase(ctx context.Context, warmupIterations, itera
 		record.PostgresBoundaryClosure = &closure
 	}
 	if s.references && testCase.WriteScenario == nil {
-		var rawIsolation []pgx.TxIsoLevel
-		if len(s.readTransactionOptions()) > 0 {
-			rawIsolation = []pgx.TxIsoLevel{pgx.RepeatableRead}
-		}
 		waterfall, err := measureCompileWaterfall(ctx, testCase.Cypher, params, s.pgDriver.KindMapper(), s.graphID, iterations, s.toolOptions)
 		if err != nil {
 			record.Status = StatusError
@@ -1057,11 +1063,7 @@ func (s *postgresSQLRunner) runCase(ctx context.Context, warmupIterations, itera
 				CaseKey: existingGraphCaseKey(ModePostgresSQL, testCase),
 			})
 		}
-		var concurrencyIsolation []pgx.TxIsoLevel
-		if len(s.readTransactionOptions()) > 0 {
-			concurrencyIsolation = []pgx.TxIsoLevel{pgx.RepeatableRead}
-		}
-		blocks, err := measurePostgresConcurrency(ctx, s.pool, explain.SQL, explain.Parameters, s.poolSize, s.concurrency, iterations, concurrencyIsolation...)
+		blocks, err := measurePostgresConcurrency(ctx, s.pool, explain.SQL, explain.Parameters, s.poolSize, s.concurrency, iterations, rawIsolation...)
 		if err != nil {
 			record.Status = StatusError
 			record.Error = fmt.Sprintf("concurrency smoke: %v", err)
@@ -1137,6 +1139,14 @@ func setReferenceMeasurementOrder(references []PostgresReferenceResult, order in
 	}
 }
 
+const (
+	// explainTextPrefix captures the analyzed plan without per-node timing.
+	explainTextPrefix = "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) "
+
+	// explainJSONPrefix captures the structured plan and its resource counters.
+	explainJSONPrefix = "EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, TIMING ON, FORMAT JSON) "
+)
+
 // postgresExplain contains translated SQL and normalized PostgreSQL EXPLAIN evidence.
 type postgresExplain struct {
 	// SQL contains the rendered SQL statement.
@@ -1151,6 +1161,8 @@ type postgresExplain struct {
 	Optimization translate.OptimizationSummary
 	// Parameters contains translated SQL parameters keyed by placeholder name.
 	Parameters map[string]any
+	// ReadIsolation records the snapshot required for read evidence and replays.
+	ReadIsolation pgx.TxIsoLevel
 }
 
 // explain translates a Cypher query and returns normalized SQL and PostgreSQL EXPLAIN evidence.
@@ -1165,7 +1177,7 @@ func (s *postgresSQLRunner) explain(ctx context.Context, cypherQuery string, par
 		planJSON json.RawMessage
 	)
 	runExplain := func(tx graph.Transaction) error {
-		result := tx.Raw("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) "+sqlQuery, translation.Parameters)
+		result := tx.Raw(explainTextPrefix+sqlQuery, translation.Parameters)
 		defer result.Close()
 
 		for result.Next() {
@@ -1181,7 +1193,7 @@ func (s *postgresSQLRunner) explain(ctx context.Context, cypherQuery string, par
 			return err
 		}
 		if !write {
-			jsonResult := tx.Raw("EXPLAIN (ANALYZE, BUFFERS, WAL, SETTINGS, TIMING ON, FORMAT JSON) "+sqlQuery, translation.Parameters)
+			jsonResult := tx.Raw(explainJSONPrefix+sqlQuery, translation.Parameters)
 			defer jsonResult.Close()
 			if jsonResult.Next() && len(jsonResult.Values()) > 0 {
 				planJSON, err = encodePostgresPlanJSON(jsonResult.Values()[0])
@@ -1199,16 +1211,26 @@ func (s *postgresSQLRunner) explain(ctx context.Context, cypherQuery string, par
 		return nil
 	}
 
-	var explainErr error
+	var (
+		explainErr    error
+		readIsolation pgx.TxIsoLevel
+	)
 	if write {
 		explainErr = s.db.WriteTransaction(ctx, runExplain)
 		if errors.Is(explainErr, errScaleWriteRollback) {
 			explainErr = nil
 		}
-	} else if readOptions := s.readTransactionOptions(); len(readOptions) > 0 {
-		explainErr = s.db.ReadTransaction(ctx, runExplain, readOptions...)
 	} else {
-		explainErr = s.db.ReadTransaction(ctx, runExplain)
+		readOptions := s.readTransactionOptions()
+		// Native Cypher dispatch opens a snapshot for compact search. Raw EXPLAIN
+		// and subsequent SQL replays must establish their own stable snapshot.
+		if len(readOptions) == 0 && usesBudgetedCompactSearch(translation.Optimization) {
+			readOptions = []graph.TransactionOption{pg.OptionSetTransactionIsolation(pgx.RepeatableRead)}
+		}
+		if len(readOptions) > 0 {
+			readIsolation = pgx.RepeatableRead
+		}
+		explainErr = s.db.ReadTransaction(ctx, runExplain, readOptions...)
 	}
 	if explainErr != nil {
 		return postgresExplain{}, explainErr
@@ -1221,13 +1243,22 @@ func (s *postgresSQLRunner) explain(ctx context.Context, cypherQuery string, par
 		}
 	}
 	return postgresExplain{
-		SQL:          sqlQuery,
-		Plan:         plan,
-		PlanJSON:     planJSON,
-		Metrics:      metrics,
-		Optimization: translation.Optimization,
-		Parameters:   translation.Parameters,
+		SQL:           sqlQuery,
+		Plan:          plan,
+		PlanJSON:      planJSON,
+		Metrics:       metrics,
+		Optimization:  translation.Optimization,
+		Parameters:    translation.Parameters,
+		ReadIsolation: readIsolation,
 	}, nil
+}
+
+// usesBudgetedCompactSearch reports whether the lowered SQL needs a stable compact-search snapshot.
+func usesBudgetedCompactSearch(optimization translate.OptimizationSummary) bool {
+	plan := optimization.LoweringPlan
+	return plan != nil && slices.ContainsFunc(plan.ShortestPathExecutor, func(decision optimize.ShortestPathExecutorDecision) bool {
+		return decision.SelectedExecutor == optimize.ShortestPathExecutorASPA1DAGV2
+	})
 }
 
 // translateCypher parses and translates Cypher, applying forced tool options when configured.

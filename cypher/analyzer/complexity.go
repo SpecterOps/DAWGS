@@ -197,6 +197,7 @@ func anyToInt64(rawValue any) (int64, error) {
 	}
 }
 
+// Enter accounts for each syntax node as the walker visits it.
 func (s *ComplexityVisitor) Enter(node cypher.SyntaxNode) {
 	switch typedNode := node.(type) {
 	case *cypher.PatternPart:
@@ -225,6 +226,11 @@ func (s *ComplexityVisitor) Enter(node cypher.SyntaxNode) {
 		}
 
 	case *cypher.Limit:
+		// A parameter is supported, but its value does not establish a
+		// static upper bound for this syntax-only complexity estimate.
+		if _, parameter := typedNode.Value.(*cypher.Parameter); parameter {
+			break
+		}
 		// Limits typically reduce search space but only if the limit is reasonable
 		if limitLiteral, typeOK := typedNode.Value.(*cypher.Literal); !typeOK {
 			s.SetErrorf("expected literal but received %T", limitLiteral)

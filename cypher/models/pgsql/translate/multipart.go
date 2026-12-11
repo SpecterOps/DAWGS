@@ -173,30 +173,34 @@ func (s *Translator) buildStagedMultiPartQuery(firstWrite int) error {
 // must uniquely identify the temporary relations for this execution.
 func TranslatedStatements(translation Result, tablePrefix string) ([]format.Formatted, error) {
 	if len(translation.Stages) == 0 {
-		formatted, err := Translated(translation)
-		if err != nil {
+		if formatted, err := Translated(translation); err != nil {
 			return nil, err
+		} else {
+			return []format.Formatted{formatted}, nil
 		}
-		return []format.Formatted{formatted}, nil
 	}
 	if tablePrefix == "" {
 		return nil, fmt.Errorf("multipart temporary tables require a unique table prefix")
 	}
+
 	bindings := map[pgsql.Identifier]struct{}{}
 	for index, stage := range translation.Stages {
 		if index == len(translation.Stages)-1 {
 			if stage.Binding != "" {
 				return nil, fmt.Errorf("final multipart stage must not have an output binding")
 			}
+
 			continue
 		}
+
 		name := tablePrefix + stage.Binding.String()
-		if stage.Binding == "" || strings.ContainsRune(name, '\x00') || len(name) > 63 {
+		if stage.Binding == "" || !pgsql.ValidIdentifierName(name) {
 			return nil, fmt.Errorf("invalid multipart temporary table name for stage %d", index)
 		}
 		if _, duplicate := bindings[stage.Binding]; duplicate {
 			return nil, fmt.Errorf("duplicate multipart output binding %q", stage.Binding)
 		}
+
 		bindings[stage.Binding] = struct{}{}
 	}
 
@@ -204,26 +208,38 @@ func TranslatedStatements(translation Result, tablePrefix string) ([]format.Form
 		statements []format.Formatted
 		inputs     []pgsql.CommonTableExpression
 	)
+
 	for _, stage := range translation.Stages {
 		query := prependQueryCTEs(stage.Query, inputs)
-		formatted, err := format.Statement(query, format.NewOutputBuilder().WithTargetGraph(translation.GraphID))
-		if err != nil {
+		if formatted, err := format.Statement(query, format.NewOutputBuilder().WithTargetGraph(translation.GraphID)); err != nil {
 			return nil, err
+		} else {
+			if stage.Binding != "" {
+				var (
+					name       = tablePrefix + stage.Binding.String()
+					quotedName = `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+				)
+
+				formatted.Statement = "create temporary table pg_temp." + quotedName + " on commit drop as " + formatted.Statement
+				inputs = append(inputs, pgsql.CommonTableExpression{
+					Alias: pgsql.TableAlias{
+						Name: stage.Binding,
+					},
+					Query: pgsql.Query{
+						Body: pgsql.Select{
+							Projection: pgsql.Projection{pgsql.WildcardIdentifier},
+							From: []pgsql.FromClause{{
+								Source: pgsql.FormattingLiteral("pg_temp." + quotedName),
+							}},
+						},
+					},
+				})
+			}
+
+			statements = append(statements, formatted)
 		}
-		if stage.Binding != "" {
-			name := tablePrefix + stage.Binding.String()
-			quotedName := `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
-			formatted.Statement = "create temporary table pg_temp." + quotedName + " on commit drop as " + formatted.Statement
-			inputs = append(inputs, pgsql.CommonTableExpression{
-				Alias: pgsql.TableAlias{Name: stage.Binding},
-				Query: pgsql.Query{Body: pgsql.Select{
-					Projection: pgsql.Projection{pgsql.WildcardIdentifier},
-					From:       []pgsql.FromClause{{Source: pgsql.FormattingLiteral("pg_temp." + quotedName)}},
-				}},
-			})
-		}
-		statements = append(statements, formatted)
 	}
+
 	return statements, nil
 }
 

@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestCompileTextRejectsShortestPathExpressions checks that unsupported expression positions produce a compiler error.
 func TestCompileTextRejectsShortestPathExpressions(t *testing.T) {
 	for _, optimized := range []bool{true, false} {
 		t.Run(fmt.Sprint(optimized), func(t *testing.T) {
@@ -23,10 +24,10 @@ func TestCompileTextRejectsShortestPathExpressions(t *testing.T) {
 			} {
 				t.Run(source, func(t *testing.T) {
 					for range 2 {
-						sql, _, err := manager.compileText(context.Background(), source, map[string]any{"value": int64(1)}, 7)
+						compiled, err := manager.compileText(context.Background(), source, map[string]any{"value": int64(1)}, 7)
 						require.ErrorContains(t, err, "shortest-path expressions are not supported")
 						require.NotContains(t, err.Error(), "panic")
-						require.Empty(t, sql)
+						require.Empty(t, compiled.Statement)
 					}
 				})
 			}

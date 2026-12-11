@@ -57,19 +57,52 @@ const (
 	CloseOnly
 )
 
+// DatabaseFactory constructs a test database and initializes the requested schema.
+// The backend remains selected by the connection URI. A successful factory owns
+// the supplied pool; OpenSession closes it if construction fails. Implementations
+// must return nil on failure and clean up any additional resources they acquired.
+type DatabaseFactory func(context.Context, string, dawgs.Config, *graph.Schema) (graph.Database, error)
+
+// Options selects backend construction, fixture schema and cleanup for an integration session.
 type Options struct {
-	RequireDriver          string
-	SkipIfNoConnection     bool
-	SkipIfDriverMismatch   bool
+	// DatabaseFactory optionally replaces construction and schema setup for an independent assembly.
+	DatabaseFactory DatabaseFactory
+
+	// RequireDriver requires the URI-selected backend to match this registered name.
+	RequireDriver string
+
+	// SkipIfNoConnection allows Open to skip tests without runtime connection configuration.
+	SkipIfNoConnection bool
+
+	// SkipIfDriverMismatch allows Open to skip tests for a different URI-selected backend.
+	SkipIfDriverMismatch bool
+
+	// ConnectionStringEnvVar overrides the runtime variable containing the backend URI.
 	ConnectionStringEnvVar string
-	GraphName              string
-	GraphQueryMemoryLimit  size.Size
-	Schema                 *graph.Schema
-	ExtraNodeKinds         graph.Kinds
-	ExtraEdgeKinds         graph.Kinds
-	Datasets               []string
-	DatasetPath            func(name string) string
-	CleanupMode            CleanupMode
+
+	// GraphName overrides the generated fixture graph name.
+	GraphName string
+
+	// GraphQueryMemoryLimit bounds graph processing for this session.
+	GraphQueryMemoryLimit size.Size
+
+	// Schema supplies explicit schema instead of deriving it from datasets and extra kinds.
+	Schema *graph.Schema
+
+	// ExtraNodeKinds adds query-only node kinds to the derived fixture schema.
+	ExtraNodeKinds graph.Kinds
+
+	// ExtraEdgeKinds adds query-only relationship kinds to the derived fixture schema.
+	ExtraEdgeKinds graph.Kinds
+
+	// Datasets names fixture datasets used to derive the schema.
+	Datasets []string
+
+	// DatasetPath resolves dataset names to fixture paths.
+	DatasetPath func(name string) string
+
+	// CleanupMode selects graph deletion or close-only cleanup.
+	CleanupMode CleanupMode
 }
 
 // Session owns a backend connection, default graph and cleanup policy for integration work.
@@ -115,8 +148,10 @@ func DriverFromConnectionString(connStr string) (string, error) {
 
 // OpenSession opens the configured database, initializes its schema, and returns an integration session.
 func OpenSession(opts Options) (*Session, error) {
-	ctx := context.Background()
-	connEnv := opts.ConnectionStringEnvVar
+	var (
+		ctx     = context.Background()
+		connEnv = opts.ConnectionStringEnvVar
+	)
 	if connEnv == "" {
 		connEnv = ConnectionStringEnv
 	}
@@ -135,24 +170,27 @@ func OpenSession(opts Options) (*Session, error) {
 		return nil, fmt.Errorf("%w: %s is not a %s connection string", errDriverMismatch, connEnv, opts.RequireDriver)
 	}
 
-	cfg := dawgs.Config{
-		ConnectionString:      connStr,
-		GraphQueryMemoryLimit: opts.graphQueryMemoryLimit(),
-	}
+	var (
+		cfg = dawgs.Config{
+			ConnectionString:      connStr,
+			GraphQueryMemoryLimit: opts.graphQueryMemoryLimit(),
+		}
 
-	session := &Session{
-		ConnectionString: connStr,
-		Driver:           driver,
-		Ctx:              ctx,
-		cleanupMode:      opts.CleanupMode,
-	}
+		session = &Session{
+			ConnectionString: connStr,
+			Driver:           driver,
+			Ctx:              ctx,
+			cleanupMode:      opts.CleanupMode,
+		}
+	)
 
 	if driver == pg.DriverName {
 		poolCfg, err := pgxpool.ParseConfig(connStr)
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse pool configuration: %w", err)
 		}
-		pool, err := pg.NewPool(poolCfg)
+
+		pool, err := pg.NewPoolWithRuntimeConfig(ctx, poolCfg, pg.DefaultRuntimeConfig())
 		if err != nil {
 			return nil, fmt.Errorf("failed to create PG pool: %w", err)
 		}
@@ -160,31 +198,50 @@ func OpenSession(opts Options) (*Session, error) {
 		session.PGPool = pool
 	}
 
-	db, err := dawgs.Open(ctx, driver, cfg)
-	if err != nil {
+	schema := opts.Schema
+	if schema == nil {
+		resolvedSchema, err := buildSchema(opts)
+		if err != nil {
+			if session.PGPool != nil {
+				session.PGPool.Close()
+			}
+
+			return nil, fmt.Errorf("failed to build schema: %w", err)
+		}
+		schema = resolvedSchema
+	}
+
+	factory := opts.DatabaseFactory
+	if factory == nil {
+		factory = openDatabase
+	}
+	if db, err := factory(ctx, driver, cfg, schema); err != nil {
 		if session.PGPool != nil {
 			session.PGPool.Close()
 		}
-		return nil, fmt.Errorf("failed to open database: %w", err)
-	}
-	session.DB = db
 
-	schema := opts.Schema
-	if schema == nil {
-		schema, err = buildSchema(opts)
-		if err != nil {
-			_ = db.Close(ctx)
-			return nil, fmt.Errorf("failed to build schema: %w", err)
-		}
-	}
-	if schema != nil {
-		if err := db.AssertSchema(ctx, *schema); err != nil {
-			_ = db.Close(ctx)
-			return nil, fmt.Errorf("failed to assert schema: %w", err)
-		}
+		return nil, fmt.Errorf("failed to open database: %w", err)
+	} else {
+		session.DB = db
 	}
 
 	return session, nil
+}
+
+// openDatabase retains ordinary registered construction and schema initialization.
+func openDatabase(ctx context.Context, driver string, config dawgs.Config, schema *graph.Schema) (graph.Database, error) {
+	if db, err := dawgs.Open(ctx, driver, config); err != nil {
+		return nil, err
+	} else {
+		if schema != nil {
+			if err := db.AssertSchema(ctx, *schema); err != nil {
+				_ = db.Close(ctx)
+				return nil, fmt.Errorf("failed to assert schema: %w", err)
+			}
+		}
+
+		return db, nil
+	}
 }
 
 // Open initializes an integration session and registers it for cleanup.

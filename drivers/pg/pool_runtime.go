@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"weak"
 
@@ -16,9 +17,18 @@ import (
 // poolInitConnectionTimeout bounds initial pgx pool connection setup.
 const poolInitConnectionTimeout = 10 * time.Second
 
-// poolRuntime owns connection-local state for one pool. It is created together
-// with the pool by NewPool or NewPoolWithRuntimeConfig.
+// poolRuntime owns the connection-local state of a pool created by NewPool or
+// NewPoolWithRuntimeConfig.
 type poolRuntime struct {
+	// bindingMu serializes supplied-session ownership transfer with the start of shutdown.
+	bindingMu sync.Mutex
+
+	// sqlOwner excludes independent native execution after a supplied-session consumer binds.
+	sqlOwner atomic.Pointer[SQLPool]
+
+	// closed prevents ownership transfer and acquisitions once runtime teardown starts.
+	closed atomic.Bool
+
 	// pool is weak because copied configuration callbacks can outlive their
 	// original pool. Drivers retain their pools strongly while using them.
 	pool weak.Pointer[pgxpool.Pool]
@@ -240,6 +250,7 @@ func NewPoolWithRuntimeConfig(ctx context.Context, poolConfig *pgxpool.Config, c
 		return nil, err
 	}
 	owner.pool = weak.Make(underlying)
+
 	registerPoolRuntime(underlying, owner)
 	return underlying, nil
 }
@@ -265,6 +276,10 @@ func (s *poolRuntime) close() {
 		return
 	}
 	s.closeOnce.Do(func() {
+		s.bindingMu.Lock()
+		s.closed.Store(true)
+		s.bindingMu.Unlock()
+
 		if pool := s.pool.Value(); pool != nil {
 			pool.Close()
 		}
@@ -272,7 +287,21 @@ func (s *poolRuntime) close() {
 		if s.provider != nil {
 			s.provider.close()
 		}
+		s.sqlOwner.Store(nil)
 	})
+}
+
+// beginNativeClose excludes a concurrent supplied-session transfer before native teardown.
+func (s *poolRuntime) beginNativeClose() error {
+	s.bindingMu.Lock()
+	defer s.bindingMu.Unlock()
+
+	if s.sqlOwner.Load() != nil {
+		return ErrSQLPoolOwned
+	}
+	s.closed.Store(true)
+
+	return nil
 }
 
 // Reset closes idle physical connections and causes acquired connections to be

@@ -25,7 +25,9 @@ func TestKindMapperReadCommittedAdoptsAcrossPrivateLookups(t *testing.T) {
 		isolation:     pgx.ReadCommitted,
 	}
 	mapper := &transactionKindMapper{
-		tx:       tx,
+		source: metadataTransaction{
+			transaction: tx,
+		},
 		snapshot: manager.kindCache.current.Load(),
 	}
 	mapper.learn(learned, 2)
@@ -69,7 +71,9 @@ func TestKindMapperReadCommittedRevalidatesExistingRegistration(t *testing.T) {
 				isolation:     pgx.ReadCommitted,
 			}
 			mapper := &transactionKindMapper{
-				tx:       tx,
+				source: metadataTransaction{
+					transaction: tx,
+				},
 				snapshot: manager.kindCache.current.Load(),
 			}
 			mapper.register(registered, 2)
@@ -110,7 +114,9 @@ func TestKindMapperReadCommittedRegistrationRevalidationFailure(t *testing.T) {
 		isolation:     pgx.ReadCommitted,
 	}
 	mapper := &transactionKindMapper{
-		tx:       tx,
+		source: metadataTransaction{
+			transaction: tx,
+		},
 		snapshot: manager.kindCache.current.Load(),
 	}
 	tx.kindMapper = mapper
@@ -129,12 +135,19 @@ func TestKindMapperReadCommittedRegistrationRevalidationFailure(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+// TestKindMapperReadCommittedDiscardsRemovedLookup checks that a removed kind disappears after a read-committed refresh.
 func TestKindMapperReadCommittedDiscardsRemovedLookup(t *testing.T) {
 	manager := testKindManager(t)
 	known, removed := graph.StringKind("Known"), graph.StringKind("Removed")
 	require.True(t, manager.kindCache.merge(map[graph.Kind]int16{known: 1}, 0))
 	mapper := &transactionKindMapper{
-		tx:       &transaction{schemaManager: manager, tx: benchmarkKindTransaction{}, isolation: pgx.ReadCommitted},
+		source: metadataTransaction{
+			transaction: &transaction{
+				schemaManager: manager,
+				tx:            benchmarkKindTransaction{},
+				isolation:     pgx.ReadCommitted,
+			},
+		},
 		snapshot: manager.kindCache.current.Load(),
 	}
 	mapper.learn(removed, 2)
@@ -155,16 +168,19 @@ func TestKindMapperStableSnapshotDoesNotUseNewEpochFallback(t *testing.T) {
 			require.True(t, manager.kindCache.merge(map[graph.Kind]int16{original: 1}, 0))
 			mock, err := pgxmock.NewConn()
 			require.NoError(t, err)
+			owner := &transaction{
+				ctx:           context.Background(),
+				schemaManager: manager,
+				tx:            mock,
+				isolation:     isolation,
+			}
 			mapper := &transactionKindMapper{
-				tx: &transaction{
-					ctx:           context.Background(),
-					schemaManager: manager,
-					tx:            mock,
-					isolation:     isolation,
+				source: metadataTransaction{
+					transaction: owner,
 				},
 				snapshot: manager.kindCache.current.Load(),
 			}
-			mapper.tx.kindMapper = mapper
+			owner.kindMapper = mapper
 			require.True(t, manager.kindCache.replace(manager.kindCache.current.Load(), manager.kindCache.requested.Load(), map[graph.Kind]int16{replacement: 1, added: 2}, false, func() {}))
 
 			// Fallback lookups must be fenced even before the next query boundary.
@@ -188,10 +204,19 @@ func TestKindMapperStableSnapshotDoesNotUseNewEpochFallback(t *testing.T) {
 	}
 }
 
+// TestKindMapperPrivateCatalogNeverAdoptsSharedSnapshot keeps kind resolution local to a private transaction catalog.
 func TestKindMapperPrivateCatalogNeverAdoptsSharedSnapshot(t *testing.T) {
 	manager := testKindManager(t)
 	shared := graph.StringKind("Shared")
-	mapper := &transactionKindMapper{tx: &transaction{schemaManager: manager}, snapshot: &kindSnapshot{}, privateCatalog: true}
+	mapper := &transactionKindMapper{
+		source: metadataTransaction{
+			transaction: &transaction{
+				schemaManager: manager,
+			},
+		},
+		snapshot:       &kindSnapshot{},
+		privateCatalog: true,
+	}
 	before := mapper.snapshot
 	require.True(t, manager.kindCache.merge(map[graph.Kind]int16{shared: 1}, 0))
 	require.NoError(t, mapper.adopt())

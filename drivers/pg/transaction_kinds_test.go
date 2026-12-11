@@ -24,7 +24,9 @@ func TestTransactionKindMapperOwnership(t *testing.T) {
 		schemaManager: manager,
 	}
 	mapper := &transactionKindMapper{
-		tx: tx,
+		source: metadataTransaction{
+			transaction: tx,
+		},
 	}
 	tx.kindMapper = mapper
 	known, fresh := graph.StringKind("Known"), graph.StringKind("Fresh")
@@ -71,7 +73,9 @@ func TestTransactionKindMapperErrors(t *testing.T) {
 				tx:  mock,
 			}
 			mapper := &transactionKindMapper{
-				tx: tx,
+				source: metadataTransaction{
+					transaction: tx,
+				},
 			}
 			tx.kindMapper = mapper
 			failure := errors.New("metadata failure")

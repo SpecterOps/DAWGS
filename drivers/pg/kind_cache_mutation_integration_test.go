@@ -4,6 +4,7 @@ package pg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -76,6 +77,45 @@ func TestKindCacheDirectMutationsUseRefreshedKinds(t *testing.T) {
 				return nil
 			}))
 		})
+	}
+}
+
+// TestNativeBatchPrivateKindsFollowSQLOutcome checks that batch registrations
+// made inside a private SQL unit are visible to the cache only after commit.
+func TestNativeBatchPrivateKindsFollowSQLOutcome(t *testing.T) {
+	driver := newV2IntegrationDriver(t, 1, 8, nil)
+	setUpV2IntegrationGraph(t, driver)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	failure := errors.New("batch work rejected after kind registration")
+
+	for _, workErr := range []error{failure, nil} {
+		kind := graph.StringKind(fmt.Sprintf("PrivateBatchKind%d", time.Now().UnixNano()))
+		t.Cleanup(func() {
+			_, err := driver.pool.Exec(context.Background(), "delete from kind where name=$1", kind.String())
+			require.NoError(t, err)
+		})
+		var id int16
+		err := driver.BatchOperation(ctx, func(operation graph.Batch) error {
+			return operation.(*batch).runPrivateBufferSQL(func(execution BatchExecution) error {
+				ids, err := execution.Kinds.AssertKinds(ctx, graph.Kinds{kind})
+				require.NoError(t, err)
+				require.Len(t, ids, 1)
+				id = ids[0]
+				require.NotContains(t, driver.GetKindIDsByKind(), id)
+				return workErr
+			})
+		})
+		require.ErrorIs(t, err, workErr)
+
+		var exists bool
+		require.NoError(t, driver.pool.QueryRow(ctx, "select exists(select 1 from kind where id=$1 and name=$2)", id, kind.String()).Scan(&exists))
+		require.Equal(t, workErr == nil, exists)
+		if exists {
+			require.Equal(t, kind, driver.GetKindIDsByKind()[id])
+		} else {
+			require.NotContains(t, driver.GetKindIDsByKind(), id)
+		}
 	}
 }
 

@@ -47,6 +47,7 @@ func inQueryCallCases() []struct {
 	return cases
 }
 
+// TestCompileTextRejectsInQueryCall checks that an embedded procedure call produces a compiler error.
 func TestCompileTextRejectsInQueryCall(t *testing.T) {
 	for _, optimized := range []bool{true, false} {
 		t.Run(fmt.Sprint(optimized), func(t *testing.T) {
@@ -55,10 +56,10 @@ func TestCompileTextRejectsInQueryCall(t *testing.T) {
 			for _, tc := range inQueryCallCases() {
 				t.Run(tc.source, func(t *testing.T) {
 					for range 2 {
-						sql, _, err := manager.compileText(context.Background(), tc.source, map[string]any{"value": int64(1)}, 7)
+						compiled, err := manager.compileText(context.Background(), tc.source, map[string]any{"value": int64(1)}, 7)
 						require.ErrorContains(t, err, tc.message)
 						require.NotContains(t, err.Error(), "panic")
-						require.Empty(t, sql)
+						require.Empty(t, compiled.Statement)
 					}
 				})
 			}

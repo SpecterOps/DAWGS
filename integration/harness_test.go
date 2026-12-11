@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/specterops/dawgs"
 	"github.com/specterops/dawgs/drivers/neo4j"
 	"github.com/specterops/dawgs/drivers/pg"
 	"github.com/specterops/dawgs/graph"
@@ -139,6 +140,7 @@ func TestOpenSkipsUnselectedBackend(t *testing.T) {
 	}
 }
 
+// TestFixtureSchemaCombinesKindsWithoutDatabase validates fixture schema derivation independently of backend construction.
 func TestFixtureSchemaCombinesKindsWithoutDatabase(t *testing.T) {
 	fixturePath := filepath.Join(t.TempDir(), "fixture.json")
 	require.NoError(t, os.WriteFile(fixturePath, []byte(`{"graph": {
@@ -148,18 +150,21 @@ func TestFixtureSchemaCombinesKindsWithoutDatabase(t *testing.T) {
 		],
 		"edges": [{"start_id": "a", "end_id": "b", "kind": "Link"}]
 	}}`), 0o600))
+
 	for _, name := range []string{"", "custom_graph"} {
-		opts := Options{
-			GraphName:      name,
-			Datasets:       []string{"fixture"},
-			ExtraNodeKinds: graph.Kinds{graph.StringKind("Shared"), graph.StringKind("Extra")},
-			ExtraEdgeKinds: graph.Kinds{graph.StringKind("Link"), graph.StringKind("ExtraLink")},
-			DatasetPath: func(dataset string) string {
-				require.Equal(t, "fixture", dataset)
-				return fixturePath
-			},
-		}
-		schema, err := buildSchema(opts)
+		var (
+			opts = Options{
+				GraphName:      name,
+				Datasets:       []string{"fixture"},
+				ExtraNodeKinds: graph.Kinds{graph.StringKind("Shared"), graph.StringKind("Extra")},
+				ExtraEdgeKinds: graph.Kinds{graph.StringKind("Link"), graph.StringKind("ExtraLink")},
+				DatasetPath: func(dataset string) string {
+					require.Equal(t, "fixture", dataset)
+					return fixturePath
+				},
+			}
+			schema, err = buildSchema(opts)
+		)
 		require.NoError(t, err)
 		require.NotNil(t, schema)
 		if name == "" {
@@ -171,13 +176,16 @@ func TestFixtureSchemaCombinesKindsWithoutDatabase(t *testing.T) {
 		require.ElementsMatch(t, []string{"First", "Shared", "Extra"}, schema.Graphs[0].Nodes.Strings())
 		require.ElementsMatch(t, []string{"Link", "ExtraLink"}, schema.Graphs[0].Edges.Strings())
 	}
+
 	schema, err := buildSchema(Options{})
 	require.NoError(t, err)
 	require.Nil(t, schema)
 	defaults := Options{}
 	require.Equal(t, "testdata/base.json", defaults.datasetPath()("base"))
 	require.Equal(t, size.Gibibyte, defaults.graphQueryMemoryLimit())
-	require.Equal(t, size.Mebibyte, (Options{GraphQueryMemoryLimit: size.Mebibyte}).graphQueryMemoryLimit())
+	require.Equal(t, size.Mebibyte, (Options{
+		GraphQueryMemoryLimit: size.Mebibyte,
+	}).graphQueryMemoryLimit())
 }
 
 type rollbackHarnessDatabase struct {
@@ -243,6 +251,55 @@ func TestSessionRollbackPreservesFailures(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.ErrorIs(t, db.delegateErr, errFixtureRollback)
+			}
+		})
+	}
+}
+
+// TestOpenSessionDatabaseFactory passes the unchanged backend, memory and schema to external construction.
+func TestOpenSessionDatabaseFactory(t *testing.T) {
+	t.Setenv(ConnectionStringEnv, "neo4j://example.invalid")
+	var (
+		failure = errors.New("assembly failed")
+		schema  = &graph.Schema{
+			DefaultGraph: graph.Graph{
+				Name: "factory",
+			},
+		}
+	)
+
+	for _, rejected := range []bool{false, true} {
+		t.Run(map[bool]string{false: "success", true: "failure"}[rejected], func(t *testing.T) {
+			var (
+				called       = false
+				database     = &rollbackHarnessDatabase{}
+				session, err = OpenSession(Options{
+					Schema:                schema,
+					GraphQueryMemoryLimit: size.Mebibyte,
+					DatabaseFactory: func(ctx context.Context, backend string, config dawgs.Config, requested *graph.Schema) (graph.Database, error) {
+						called = true
+						require.NotNil(t, ctx)
+						require.Equal(t, neo4j.DriverName, backend)
+						require.Equal(t, "neo4j://example.invalid", config.ConnectionString)
+						require.Nil(t, config.Pool)
+						require.Equal(t, size.Mebibyte, config.GraphQueryMemoryLimit)
+						require.Same(t, schema, requested)
+						if rejected {
+							return nil, failure
+						}
+
+						return database, nil
+					},
+				})
+			)
+			require.True(t, called)
+			if rejected {
+				require.Nil(t, session)
+				require.ErrorIs(t, err, failure)
+			} else {
+				require.NoError(t, err)
+				require.Same(t, database, session.DB)
+				require.Equal(t, neo4j.DriverName, session.Driver)
 			}
 		})
 	}

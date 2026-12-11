@@ -12,6 +12,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestCompactBuilderReportsTraversalBudgetFailure checks that an admission
+// failure is returned before compilation and retains the compact result policy.
+func TestCompactBuilderReportsTraversalBudgetFailure(t *testing.T) {
+	setOptimizedTranslationForTest(t, true)
+
+	mock, err := pgxmock.NewConn(pgxmock.QueryMatcherOption(pgxmock.QueryMatcherEqual))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, mock.ExpectationsWereMet()) })
+
+	var (
+		owner = &transaction{
+			ctx:       t.Context(),
+			tx:        mock,
+			isolation: pgx.RepeatableRead,
+		}
+		syntax = preparedCompactBuilderForTest(t, 11, 12).query
+		cause  = errors.New("traversal budget unavailable")
+	)
+	mock.ExpectExec(initializeTraversalBudgetQuery).WithArgs(pgxmock.AnyArg()).WillReturnError(cause)
+
+	execution := owner.executeBuilderQuery(syntax, func() (int32, error) {
+		return 7, nil
+	}, true)
+	require.ErrorIs(t, execution.result.Error(), cause)
+	require.True(t, execution.compact)
+}
+
 // TestCompactBuilderDelegateReuseRetainsOuterErrorPolicy checks that nested builder execution cannot change the outer result's final-error handling.
 func TestCompactBuilderDelegateReuseRetainsOuterErrorPolicy(t *testing.T) {
 	for _, outerCompact := range []bool{false, true} {
@@ -41,7 +68,9 @@ func TestCompactBuilderDelegateReuseRetainsOuterErrorPolicy(t *testing.T) {
 				manager.compilationCache.Close()
 			})
 			owner.kindMapper = &transactionKindMapper{
-				tx:       owner,
+				source: metadataTransaction{
+					transaction: owner,
+				},
 				snapshot: manager.kindCache.current.Load(),
 			}
 			builder.queryBuilder.Apply(query.Where(query.And(
@@ -50,8 +79,9 @@ func TestCompactBuilderDelegateReuseRetainsOuterErrorPolicy(t *testing.T) {
 			)))
 
 			outerStatement := "unidirectional_asp_harness_v2"
+			// The outer query has an open range in either compiler mode.
+			mock.ExpectExec("select set_config").WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
 			if outerCompact {
-				mock.ExpectExec("select set_config").WithArgs(pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("SELECT", 1))
 				outerStatement = "all_shortest_paths_dag_v2"
 			}
 			mock.ExpectQuery(outerStatement).WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(

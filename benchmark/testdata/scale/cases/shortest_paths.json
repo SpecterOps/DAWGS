@@ -20,6 +20,7 @@
         "properties": false
       },
       "shape": {
+        "fixture_tier": "normal",
         "root_predicate": "bound_id",
         "terminal_predicate": "bound_id",
         "min_depth": 1,
@@ -54,6 +55,7 @@
         "properties": true
       },
       "shape": {
+        "fixture_tier": "normal",
         "root_predicate": "bound_id",
         "terminal_predicate": "bound_id",
         "min_depth": 1,

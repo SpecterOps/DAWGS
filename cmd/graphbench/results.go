@@ -888,6 +888,10 @@ func validateJSONLAppend(existing, appended []CaseResult) error {
 			left.RunUUID, left.Arm, left.BinarySHA256, left.DirtyDiffSHA256,
 			right.RunUUID, right.Arm, right.BinarySHA256, right.DirtyDiffSHA256)
 	}
+	if !consistentTreatmentOptions(existing) || !consistentTreatmentOptions(appended) ||
+		!slices.Equal(treatmentOptions(left), treatmentOptions(right)) {
+		return errors.New("append JSONL treatment options mismatch")
+	}
 
 	// recordKey identifies one run, dataset, case, mode, and round during append validation.
 	type recordKey struct {

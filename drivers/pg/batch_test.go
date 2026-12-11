@@ -33,53 +33,97 @@ import (
 type staticKindMapper struct {
 }
 
+// TestNodeUpsertKindRemovalsUseResolvedIDs binds removal intent to the IDs resolved by node upserts.
 func TestNodeUpsertKindRemovalsUseResolvedIDs(t *testing.T) {
-	batch := sql.NewNodeUpdateBatch()
-	removedKind := graph.StringKind("Removed")
+	var (
+		batch       = sql.NewNodeUpdateBatch()
+		removedKind = graph.StringKind("Removed")
+	)
+
 	for idx, name := range []string{"untouched", "one", "two"} {
 		node := graph.PrepareNode(graph.AsProperties(map[string]any{"id": name, "preserved": true}), graph.StringKind("Base"))
 		if idx > 0 {
 			node.DeleteKinds(removedKind)
 		}
-		future, err := batch.Add(graph.NodeUpdate{Node: node, IdentityProperties: []string{"id"}})
+
+		future, err := batch.Add(graph.NodeUpdate{
+			Node:               node,
+			IdentityProperties: []string{"id"},
+		})
 		require.NoError(t, err)
 		future.Value = graph.ID(10 + idx)
 	}
+
 	removals := nodeUpsertKindRemovals(batch)
 	require.Len(t, removals, 2)
 	ids := []graph.ID{}
+
 	for _, node := range removals {
 		ids = append(ids, node.ID)
 		require.Equal(t, graph.Kinds{removedKind}, node.DeletedKinds)
 		require.Empty(t, node.Kinds, "removing a kind must not replace or add any other kinds")
 		require.Empty(t, node.Properties.Map, "the second write must leave properties alone")
 	}
+
 	require.ElementsMatch(t, []graph.ID{11, 12}, ids)
 	require.Empty(t, nodeUpsertKindRemovals(sql.NewNodeUpdateBatch()))
 }
 
+// TestNodeUpsertKindRemovalExecution checks resolved-ID kind removal on the same SQL owner.
 func TestNodeUpsertKindRemovalExecution(t *testing.T) {
 	for _, fail := range []string{"", "upsert", "removal"} {
 		t.Run("failure="+fail, func(t *testing.T) {
-			ctx := context.Background()
-			manager := NewSchemaManager(nil, 0)
-			t.Cleanup(func() { manager.parseCache.Close(); manager.compilationCache.Close() })
+			var (
+				ctx     = context.Background()
+				manager = NewSchemaManager(nil, 0)
+			)
+			t.Cleanup(func() {
+				manager.parseCache.Close()
+				manager.compilationCache.Close()
+			})
+
 			manager.hasDefaultGraph = true
-			manager.defaultGraph = model.Graph{ID: 1, Partitions: model.GraphPartitions{Node: model.NewGraphPartition("node_1")}}
+			manager.defaultGraph = model.Graph{
+				ID: 1,
+				Partitions: model.GraphPartitions{
+					Node: model.NewGraphPartition("node_1"),
+				},
+			}
 			removed := graph.StringKind("Removed")
 			manager.kindCache.merge(map[graph.Kind]int16{removed: 7}, 0)
 			node := graph.PrepareNode(graph.AsProperties(map[string]any{"id": "one"}))
 			node.DeleteKinds(removed)
-			updates := sql.NewNodeUpdateBatch()
-			future, err := updates.Add(graph.NodeUpdate{Node: node, IdentityProperties: []string{"id"}})
+			var (
+				updates     = sql.NewNodeUpdateBatch()
+				future, err = updates.Add(graph.NodeUpdate{
+					Node:               node,
+					IdentityProperties: []string{"id"},
+				})
+			)
 			require.NoError(t, err)
 			parameters := NewNodeUpsertParameters(1)
 			parameters.IDFutures = append(parameters.IDFutures, future)
-			b := &batch{ctx: ctx, schemaManager: manager, innerTransaction: &transaction{schemaManager: manager, kindMapper: &transactionKindMapper{kinds: map[graph.Kind]int16{removed: 7}, ids: map[int16]graph.Kind{7: removed}}}, kindIDEncoder: Int2ArrayEncoder{buffer: &bytes.Buffer{}}}
+			writer := &batchWriter{
+				MutationBatch: &MutationBatch{
+					kindIDEncoder: Int2ArrayEncoder{
+						buffer: &bytes.Buffer{},
+					},
+				},
+				execution: BatchExecution{
+					Context: ctx,
+					Kinds: &transactionKindMapper{
+						kinds: map[graph.Kind]int16{removed: 7},
+						ids:   map[int16]graph.Kind{7: removed},
+					},
+					ResolveGraph: func() (model.Graph, error) { return manager.defaultGraph, nil },
+				},
+			}
 			mock, err := pgxmock.NewConn(pgxmock.QueryMatcherOption(pgxmock.QueryMatcherEqual))
 			require.NoError(t, err)
-			failure := errors.New("forced write failure")
-			upsert := mock.ExpectQuery(sql.FormatNodeUpsert(manager.defaultGraph, []string{"id"})).WithArgs(int32(1), parameters.KindIDSlices, parameters.Properties)
+			var (
+				failure = errors.New("forced write failure")
+				upsert  = mock.ExpectQuery(sql.FormatNodeUpsert(manager.defaultGraph, []string{"id"})).WithArgs(int32(1), parameters.KindIDSlices, parameters.Properties)
+			)
 			if fail == "upsert" {
 				upsert.WillReturnError(failure)
 			} else {
@@ -91,7 +135,7 @@ func TestNodeUpsertKindRemovalExecution(t *testing.T) {
 					removal.WillReturnRows(pgxmock.NewRows([]string{}))
 				}
 			}
-			err = b.flushNodeUpsertBatchWithDriver(updates, parameters, mock)
+			err = writer.flushNodeUpsertBatchWithDriver(updates, parameters, mock)
 			if fail == "" {
 				require.NoError(t, err)
 			} else {
@@ -161,4 +205,15 @@ func TestRelationshipCreateBatchBuilderMergesPropertiesByConflictKey(t *testing.
 	require.NoError(t, err)
 	require.Len(t, batch.startIDs, 2)
 	require.Len(t, batch.edgePropertyBags, 2)
+}
+
+// TestRelationshipCreateBatchBuilderEncodingFailureReturnsNil keeps failed encoded batches unobservable.
+func TestRelationshipCreateBatchBuilderEncodingFailureReturnsNil(t *testing.T) {
+	builder := newRelationshipCreateBatchBuilder(1)
+	require.NoError(t, builder.Add(context.Background(), staticKindMapper{}, graph.NewRelationship(0, 1, 2,
+		graph.NewProperties().Set("unsupported", func() {}), graph.StringKind("Edge"))))
+
+	encoded, err := builder.Build()
+	require.Error(t, err)
+	require.Nil(t, encoded)
 }

@@ -365,6 +365,15 @@ func NewValueMapper(mappers ...MapFunc) ValueMapper {
 	}
 }
 
+// NewDelegatingValueMapper delegates the complete mapping decision to mapper.
+// Unlike NewValueMapper, it adds no implicit scalar fallback. This lets an
+// operation enforce its lifetime around all decoding, including scalar values.
+func NewDelegatingValueMapper(mapper MapFunc) ValueMapper {
+	return ValueMapper{
+		mapperFuncs: []MapFunc{mapper},
+	}
+}
+
 func (s ValueMapper) Map(value, target any) bool {
 	for _, mapperFunc := range s.mapperFuncs {
 		if mapperFunc(value, target) {

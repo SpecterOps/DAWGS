@@ -107,6 +107,7 @@
         "properties": false
       },
       "shape": {
+        "fixture_tier": "normal",
         "root_predicate": "selective_property",
         "terminal_predicate": "fixed_suffix",
         "edge_kinds": ["Expand", "EnterSuffix", "ContinueSuffix", "CompleteSuffix"],
@@ -154,6 +155,7 @@
         "properties": true
       },
       "shape": {
+        "fixture_tier": "normal",
         "root_predicate": "selective_property",
         "terminal_predicate": "fixed_suffix",
         "edge_kinds": ["Expand", "EnterSuffix", "ContinueSuffix", "CompleteSuffix"],

@@ -27,7 +27,7 @@ type PoolConfig struct {
 	MaxConnections int32
 }
 
-// RuntimeConfig configures the connection-resident translation cache.
+// RuntimeConfig configures PostgreSQL pool limits and translation caches.
 type RuntimeConfig struct {
 	// TranslationCacheEntries is the exact SIEVE entry capacity for each live
 	// physical PostgreSQL connection. Zero disables retention.
@@ -38,7 +38,7 @@ type RuntimeConfig struct {
 	SharedShortestPathTemplateEntries int
 
 	// Pool optionally overrides the v1-compatible connection limits. Nil uses
-	// DefaultConfig's limits; a non-nil value must have MaxConnections >= 1
+	// DefaultRuntimeConfig's limits; a non-nil value must have MaxConnections >= 1
 	// and MinConnections <= MaxConnections.
 	Pool *PoolConfig
 }

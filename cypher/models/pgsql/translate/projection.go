@@ -1912,8 +1912,14 @@ func (s *Translator) prepareProjection(projection *cypher.Projection) error {
 	currentPart.PrepareProjections(projection.Distinct)
 
 	if projection.Skip != nil {
-		if cypherLiteral, isLiteral := projection.Skip.Value.(*cypher.Literal); !isLiteral {
-			return fmt.Errorf("expected a literal skip value but received: %T", projection.Skip.Value)
+		if parameter, ok := projection.Skip.Value.(*cypher.Parameter); ok {
+			if value, err := s.translatePageParameter(parameter); err != nil {
+				return err
+			} else {
+				currentPart.Skip = value
+			}
+		} else if cypherLiteral, isLiteral := projection.Skip.Value.(*cypher.Literal); !isLiteral {
+			return fmt.Errorf("expected an integer literal or parameter skip value but received: %T", projection.Skip.Value)
 		} else if pgLiteral, err := pgsql.AsLiteral(cypherLiteral.Value); err != nil {
 			return err
 		} else {
@@ -1922,8 +1928,14 @@ func (s *Translator) prepareProjection(projection *cypher.Projection) error {
 	}
 
 	if projection.Limit != nil {
-		if cypherLiteral, isLiteral := projection.Limit.Value.(*cypher.Literal); !isLiteral {
-			return fmt.Errorf("expected a literal limit value but received: %T", projection.Limit.Value)
+		if parameter, ok := projection.Limit.Value.(*cypher.Parameter); ok {
+			if value, err := s.translatePageParameter(parameter); err != nil {
+				return err
+			} else {
+				currentPart.Limit = value
+			}
+		} else if cypherLiteral, isLiteral := projection.Limit.Value.(*cypher.Literal); !isLiteral {
+			return fmt.Errorf("expected an integer literal or parameter limit value but received: %T", projection.Limit.Value)
 		} else if pgLiteral, err := pgsql.AsLiteral(cypherLiteral.Value); err != nil {
 			return err
 		} else {
@@ -1932,4 +1944,38 @@ func (s *Translator) prepareProjection(projection *cypher.Projection) error {
 	}
 
 	return nil
+}
+
+// translatePageParameter uses the ordinary parameter binder because the
+// translation walker intentionally treats SKIP and LIMIT values as leaves.
+func (s *Translator) translatePageParameter(parameter *cypher.Parameter) (pgsql.Expression, error) {
+	if err := s.validatePageParameter(parameter); err != nil {
+		return nil, err
+	}
+	s.Enter(parameter)
+	if err := s.Error(); err != nil {
+		return nil, err
+	}
+	return s.treeTranslator.PopOperand()
+}
+
+// validatePageParameter prevents PostgreSQL casts from rounding fractional
+// pages or treating NULL as an unlimited page. Parameters remain bound in SQL
+// so cached translations can rebind their values.
+func (s *Translator) validatePageParameter(parameter *cypher.Parameter) error {
+	switch value := s.resolveParameterValue(parameter).(type) {
+	case int:
+		if value >= 0 {
+			return nil
+		}
+	case int32:
+		if value >= 0 {
+			return nil
+		}
+	case int64:
+		if value >= 0 {
+			return nil
+		}
+	}
+	return fmt.Errorf("paging parameter %q must be a non-negative integer", parameter.Symbol)
 }

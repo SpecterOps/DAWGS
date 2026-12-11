@@ -348,10 +348,10 @@ func TestCompactSearchLegacyBuilderCompilationDeclinesSnapshotOwnedExecutor(t *t
 	defer cancel()
 	selectedGraph, found := driver.DefaultGraph()
 	require.True(t, found)
-	sql, _, compileErr := driver.compileText(ctx, compactSearchDriverQuery, compactSearchDriverParameters, selectedGraph.ID)
+	compiled, compileErr := driver.compileText(ctx, compactSearchDriverQuery, compactSearchDriverParameters, selectedGraph.ID)
 	require.NoError(t, compileErr)
-	require.False(t, strings.Contains(sql, "all_shortest_paths_dag_v2"))
-	require.Contains(t, sql, "unidirectional_asp_harness_v2")
+	require.False(t, strings.Contains(compiled.Statement, "all_shortest_paths_dag_v2"))
+	require.Contains(t, compiled.Statement, "unidirectional_asp_harness_v2")
 }
 
 // TestCompactSearchDriverResourceFailureCanReuseLease checks that admission failure releases its snapshot and preserves subsequent operation settings.
@@ -396,9 +396,9 @@ func TestCompactSearchDriverRawCypherStaysOptimizedWhenBuilderCompilerDisabled(t
 	}))
 	selectedGraph, found := driver.DefaultGraph()
 	require.True(t, found)
-	sql, _, err := driver.compileText(context.Background(), compactSearchDriverQuery, compactSearchDriverParameters, selectedGraph.ID)
+	compiled, err := driver.compileText(context.Background(), compactSearchDriverQuery, compactSearchDriverParameters, selectedGraph.ID)
 	require.NoError(t, err)
-	require.NotContains(t, sql, "all_shortest_paths_dag_v2")
+	require.NotContains(t, compiled.Statement, "all_shortest_paths_dag_v2")
 }
 
 // compactFailedRollback injects a cleanup failure while retaining the real transaction connection.
