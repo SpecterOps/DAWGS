@@ -139,6 +139,21 @@ DAWGS_JSONB_SAMPLES=/tmp/jsonb_samples.txt go test ./drivers/pg -run '^$' -bench
 
 Sample files hold graph data; keep them out of the repository.
 
+## JSONB property encoding
+
+`BenchmarkJSONBPropertyEncoding` in `drivers/pg` measures how the PostgreSQL
+driver encodes node and edge property maps into `jsonb` parameters when it
+writes them. It decodes the same fixtures as the decoding benchmark into
+property maps first and times only the encoding. The `all` case encodes every
+fixture in each operation.
+
+```bash
+go test ./drivers/pg -run '^$' -bench '^BenchmarkJSONBPropertyEncoding$' -benchmem -count=6
+```
+
+`DAWGS_JSONB_SAMPLES` adds a `samples` case here too, using the same sample
+file as the decoding benchmark.
+
 ## Path materialization experiment
 
 The [canonical study and action queue](experiments/path_batch_materialization_v1.md)
