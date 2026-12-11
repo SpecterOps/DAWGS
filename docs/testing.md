@@ -114,6 +114,31 @@ checks assert exact recursive frontier sizes with and without disconnected
 decoys; these row counts do not prove that physical scans never inspect rejected
 edges. Run `make test_all` separately for each backend for full validation.
 
+## JSONB property decoding
+
+`BenchmarkJSONBPropertyDecoding` in `drivers/pg` measures how the PostgreSQL
+driver decodes `json` and `jsonb` values: into `map[string]any` for node and
+edge properties, and into `any` for raw JSON result columns. Its fixtures in
+`drivers/pg/testdata/jsonb_properties.txt` have the keys, value types and
+string lengths of BloodHound node and edge property maps, with synthetic
+values, written as PostgreSQL returns `jsonb` text. The `all` case decodes
+every fixture in each operation.
+
+```bash
+go test ./drivers/pg -run '^$' -bench '^BenchmarkJSONBPropertyDecoding$' -benchmem -count=6
+```
+
+To also measure property maps from a real graph, set `DAWGS_JSONB_SAMPLES` to
+a file with one `jsonb` document per line; the benchmark adds it as the
+`samples` case. `psql` writes `jsonb` the way the driver receives it:
+
+```bash
+psql "$CONNECTION_STRING" -At -c 'SELECT properties FROM node LIMIT 100000' > /tmp/jsonb_samples.txt
+DAWGS_JSONB_SAMPLES=/tmp/jsonb_samples.txt go test ./drivers/pg -run '^$' -bench '^BenchmarkJSONBPropertyDecoding$/^samples/' -benchmem -count=6
+```
+
+Sample files hold graph data; keep them out of the repository.
+
 ## Path materialization experiment
 
 The [canonical study and action queue](experiments/path_batch_materialization_v1.md)
