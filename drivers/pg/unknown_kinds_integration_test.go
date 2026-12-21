@@ -33,11 +33,12 @@ func TestUnknownKindsRemainUnregisteredAndRecompile(t *testing.T) {
 			return result.Error()
 		}))
 	}
-	// Both compilation entry points must return empty matches without creating metadata.
+	// All compilation entry points must accept unknown kinds without creating metadata.
 	graphTarget, ok := driver.DefaultGraph()
 	require.True(t, ok)
 	for i := 0; i < 2; i++ {
 		assertCount(0)
+		require.NoError(t, driver.CanTranslate(ctx, query, nil))
 		_, _, err := driver.SchemaManager.compileText(ctx, query, nil, graphTarget.ID)
 		require.NoError(t, err)
 	}

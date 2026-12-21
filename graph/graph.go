@@ -444,5 +444,6 @@ type Database interface {
 
 	// CanTranslate verifies the given cypher can be translated to the underlying storage query language.
 	// Returns an error if a problem was encountered and nil on success.
-	CanTranslate(ctx context.Context, cypher string) error
+	// Kinds are not verified.
+	CanTranslate(ctx context.Context, query string, parameters map[string]any) error
 }

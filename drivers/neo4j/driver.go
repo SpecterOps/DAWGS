@@ -197,6 +197,6 @@ func (s *driver) OptimizeStorage(ctx context.Context) error {
 	return nil
 }
 
-func (s *driver) CanTranslate(ctx context.Context, cypher string) error {
+func (s *driver) CanTranslate(ctx context.Context, cypherQuery string, parameters map[string]any) error {
 	return nil
 }
