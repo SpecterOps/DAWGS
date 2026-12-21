@@ -197,6 +197,10 @@ func (s *driver) OptimizeStorage(ctx context.Context) error {
 	return nil
 }
 
+// CanTranslate calls the cypher translation function executed by the neo4j driver
+// which just checks a few specific query rewrite cases.
+// Does not verify the cypher can be parsed or that kinds exist.
 func (s *driver) CanTranslate(ctx context.Context, cypherQuery string, parameters map[string]any) error {
-	return nil
+	_, _, err := rewriteQuery(cypherQuery, parameters)
+	return err
 }
