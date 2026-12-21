@@ -196,3 +196,7 @@ func (s *driver) RefreshKinds(_ context.Context) error {
 func (s *driver) OptimizeStorage(ctx context.Context) error {
 	return nil
 }
+
+func (s *driver) CanTranslate(ctx context.Context, cypher string) error {
+	return nil
+}

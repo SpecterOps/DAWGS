@@ -483,6 +483,10 @@ func (s *Driver) DeleteRelationshipsByKinds(ctx context.Context, kinds graph.Kin
 	return s.execDelete(ctx, "relationship", statement, kindIDs)
 }
 
+func (s *Driver) CanTranslate(ctx context.Context, cypher string) error {
+	return nil
+}
+
 // execDelete acquires a pooled connection and runs a delete statement, wrapping acquisition and execution errors. label
 // names the delete for the acquire error message; statement and arguments are passed through unchanged so each caller
 // preserves its own SQL, positional arguments, and statement error wrapping.
