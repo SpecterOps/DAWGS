@@ -489,9 +489,7 @@ func (s *Driver) DeleteRelationshipsByKinds(ctx context.Context, kinds graph.Kin
 func (s *Driver) CanTranslate(ctx context.Context, cypherQuery string, parameters map[string]any) error {
 	// Note, uses translate.DefaultGraphID since the graph used should in no way affect the
 	// translatability of the cypher
-
-	// TODO: either make complileText not make write changes, or enforce only match commands are run
-	_, _, err := s.SchemaManager.compileText(ctx, cypherQuery, parameters, translate.DefaultGraphID)
+	_, _, err := s.SchemaManager.compileTextForDryrun(ctx, cypherQuery, parameters, translate.DefaultGraphID)
 	return err
 }
 

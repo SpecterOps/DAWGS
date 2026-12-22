@@ -20,6 +20,7 @@ func TestUnknownKindsRemainUnregisteredAndRecompile(t *testing.T) {
 	defer cancel()
 	kind := graph.StringKind(fmt.Sprintf("DAWGS023Unregistered%d", time.Now().UnixNano()))
 	query := fmt.Sprintf("MATCH (n:%s) RETURN count(n) AS c", kind)
+	createQuery := fmt.Sprintf("CREATE (n:%s)", kind)
 	assertCount := func(want int64) {
 		t.Helper()
 		require.NoError(t, driver.ReadTransaction(ctx, func(tx graph.Transaction) error {
@@ -36,6 +37,9 @@ func TestUnknownKindsRemainUnregisteredAndRecompile(t *testing.T) {
 	// All compilation entry points must accept unknown kinds without creating metadata.
 	graphTarget, ok := driver.DefaultGraph()
 	require.True(t, ok)
+	require.NoError(t, driver.CanTranslate(ctx, createQuery, nil))
+	_, _, err := driver.SchemaManager.compileTextForDryrun(ctx, createQuery, nil, graphTarget.ID)
+	require.NoError(t, err)
 	for i := 0; i < 2; i++ {
 		assertCount(0)
 		require.NoError(t, driver.CanTranslate(ctx, query, nil))
