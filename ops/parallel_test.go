@@ -97,12 +97,13 @@ func (s *fakeDatabase) WriteTransaction(context.Context, graph.TransactionDelega
 func (s *fakeDatabase) BatchOperation(context.Context, graph.BatchDelegate, ...graph.BatchOption) error {
 	return nil
 }
-func (s *fakeDatabase) AssertSchema(context.Context, graph.Schema) error  { return nil }
-func (s *fakeDatabase) Run(context.Context, string, map[string]any) error { return nil }
-func (s *fakeDatabase) Close(context.Context) error                       { return nil }
-func (s *fakeDatabase) FetchKinds(context.Context) (graph.Kinds, error)   { return nil, nil }
-func (s *fakeDatabase) RefreshKinds(context.Context) error                { return nil }
-func (s *fakeDatabase) OptimizeStorage(context.Context) error             { return nil }
+func (s *fakeDatabase) AssertSchema(context.Context, graph.Schema) error           { return nil }
+func (s *fakeDatabase) Run(context.Context, string, map[string]any) error          { return nil }
+func (s *fakeDatabase) Close(context.Context) error                                { return nil }
+func (s *fakeDatabase) FetchKinds(context.Context) (graph.Kinds, error)            { return nil, nil }
+func (s *fakeDatabase) RefreshKinds(context.Context) error                         { return nil }
+func (s *fakeDatabase) OptimizeStorage(context.Context) error                      { return nil }
+func (s *fakeDatabase) CanTranslate(context.Context, string, map[string]any) error { return nil }
 
 func (s *fakeDatabase) ReadTransaction(ctx context.Context, txDelegate graph.TransactionDelegate, options ...graph.TransactionOption) error {
 	return txDelegate(s.tx)

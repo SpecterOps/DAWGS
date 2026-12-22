@@ -149,3 +149,91 @@ func TestOptionSetStableSnapshotIsolationAllowsTemporaryWorkspaceWrites(t *testi
 		require.Equal(t, pgx.ReadWrite, cfg.Options.AccessMode)
 	}
 }
+
+func TestCanTranslate(t *testing.T) {
+	manager := NewSchemaManagerWithOptions(nil, 0, DriverOptions{
+		TranslationCacheEntries: 4,
+	})
+
+	// Translation requires either an instantiated pool to check for kinds/handle unknown kinds,
+	// or kinds to exist in the cache
+	require.True(t, manager.kindCache.merge(map[graph.Kind]int16{
+		graph.StringKind("User"):   1,
+		graph.StringKind("KNOWS"):  2,
+		graph.StringKind("Person"): 3,
+	}, manager.kindCache.current.Load().epoch))
+
+	driver := &Driver{
+		SchemaManager: manager,
+	}
+
+	for _, tc := range []struct {
+		name      string
+		query     string
+		wantError string
+	}{
+		{
+			name:  "supported query",
+			query: "MATCH (n) RETURN n",
+		},
+		{
+			name:  "translation passes case which would fail execution for type mismatch",
+			query: "MATCH (n:User) WHERE n.name = 123 RETURN n",
+		},
+		{
+			name:  "translation passes case which would fail execution for math error",
+			query: "RETURN 7 / 0",
+		},
+		{
+			name:      "translation rejects MERGE without PostgreSQL lowering",
+			query:     "MATCH (n) MERGE (n)-[:KNOWS]->(:Person)",
+			wantError: "unable to translate cypher type: *cypher.Merge",
+		},
+		{
+			name:      "frontend rejects standalone CALL",
+			query:     "CALL db.labels()",
+			wantError: "standalone CALL is not supported",
+		},
+		{
+			name:      "frontend rejects in-query CALL",
+			query:     "MATCH (n) CALL db.labels() YIELD label RETURN label",
+			wantError: "in-query CALL is not supported",
+		},
+		{
+			name:      "frontend rejects CREATE UNIQUE",
+			query:     "CREATE UNIQUE (n:User)",
+			wantError: "CREATE UNIQUE is not supported",
+		},
+		{
+			name:      "frontend rejects shortest-path expressions",
+			query:     "RETURN shortestPath((a)-[:R*]->(b)) AS p",
+			wantError: "shortest-path expressions are not supported",
+		},
+		{
+			name:      "frontend rejects list indexing",
+			query:     "WITH [1,2] AS xs RETURN xs[0]",
+			wantError: "list indexing is not supported",
+		},
+		{
+			name:      "translation rejects quantifiers in projections",
+			query:     "RETURN all(x IN [1] WHERE x = 1) AS value",
+			wantError: "aggregate grouping expression has unsupported type pgsql.Select",
+		},
+		{
+			name:      "translation rejects unsupported temporal component access",
+			query:     "RETURN date('2020-01-01').year AS v",
+			wantError: "unsupported temporal type component year on cast type date",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := driver.CanTranslate(context.Background(), tc.query, nil)
+			if tc.wantError != "" {
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), "cypher translation panicked")
+				require.ErrorContains(t, err, tc.wantError)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}

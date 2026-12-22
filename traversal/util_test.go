@@ -104,6 +104,11 @@ func (s *mockGraphDB) Run(ctx context.Context, query string, parameters map[stri
 // OptimizeStorage accepts maintenance calls without performing storage work in the test double.
 func (s *mockGraphDB) OptimizeStorage(ctx context.Context) error { return nil }
 
+// CanTranslate reports that queries are accepted by the test double.
+func (s *mockGraphDB) CanTranslate(ctx context.Context, query string, parameters map[string]any) error {
+	return nil
+}
+
 func collectionPath(startID, endID, relationshipID graph.ID) graph.Path {
 	return graph.Path{
 		Nodes: []*graph.Node{

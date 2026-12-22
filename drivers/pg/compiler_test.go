@@ -13,6 +13,51 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCompileTextForDryrunDoesNotRegisterKinds(t *testing.T) {
+	manager := NewSchemaManager(nil, 0)
+	t.Cleanup(func() {
+		manager.parseCache.Close()
+		manager.compilationCache.Close()
+	})
+
+	// Seed one known kind to verify that dry-run CREATE translation does not
+	// require a database lookup or replace any cache entries.
+	known := graph.StringKind("KnownKind")
+	unknown := graph.StringKind("UnknownKind")
+	manager.kindCache.current.Store(&kindSnapshot{
+		kinds:  map[graph.Kind]int16{known: 7},
+		ids:    map[int16]graph.Kind{7: known},
+		loaded: true,
+	})
+
+	mapper := &dryrunKindMapper{schemaManager: manager}
+	ids, err := mapper.AssertKinds(context.Background(), graph.Kinds{known, unknown})
+	require.NoError(t, err)
+	// AssertKinds is intentionally non-mutating: both kinds receive a
+	// placeholder ID because dry-run SQL is never executed or cached.
+	require.Equal(t, []int16{0, 0}, ids)
+
+	// A CREATE containing an unknown kind must still translate successfully,
+	// despite not having a real kind ID or database kind row.
+	_, _, err = manager.compileTextForDryrun(
+		context.Background(),
+		"MATCH (n) CREATE (m:"+unknown.String()+") RETURN m",
+		nil,
+		7,
+	)
+	require.NoError(t, err)
+
+	// Verify that compilation left the shared kind cache unchanged: the known
+	// kind remains mapped, while the unknown kind remains absent.
+	_, missingKnown := manager.mapKinds(graph.Kinds{known})
+	require.Empty(t, missingKnown)
+	require.Equal(t, int16(7), manager.kindCache.current.Load().kinds[known])
+
+	_, missingUnknown := manager.mapKinds(graph.Kinds{unknown})
+	require.Len(t, missingUnknown, 1)
+	require.Equal(t, unknown, missingUnknown[0])
+}
+
 func TestPrepareRegularQueryUsesStableNamesAndDoesNotMutateBuilder(t *testing.T) {
 	firstBuilder := query.NewBuilder(nil)
 	firstBuilder.Apply(

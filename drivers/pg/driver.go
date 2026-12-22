@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/specterops/dawgs/cypher/models/pgsql"
+	"github.com/specterops/dawgs/cypher/models/pgsql/translate"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -481,6 +482,15 @@ func (s *Driver) DeleteRelationshipsByKinds(ctx context.Context, kinds graph.Kin
 	const statement = "delete from edge where kind_id = any($1::int2[])"
 
 	return s.execDelete(ctx, "relationship", statement, kindIDs)
+}
+
+// CanTranslate checks that the given cypherQuery and parameters can be transformed
+// into SQL without errors. Kinds are not verified.
+func (s *Driver) CanTranslate(ctx context.Context, cypherQuery string, parameters map[string]any) error {
+	// Note, uses translate.DefaultGraphID since the graph used should in no way affect the
+	// translatability of the cypher
+	_, _, err := s.SchemaManager.compileTextForDryrun(ctx, cypherQuery, parameters, translate.DefaultGraphID)
+	return err
 }
 
 // execDelete acquires a pooled connection and runs a delete statement, wrapping acquisition and execution errors. label

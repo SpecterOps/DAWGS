@@ -231,3 +231,16 @@ func (s *DatabaseSwitch) OptimizeStorage(ctx context.Context) error {
 		return s.currentDB.OptimizeStorage(internalCtx)
 	}
 }
+
+func (s *DatabaseSwitch) CanTranslate(ctx context.Context, query string, parameters map[string]any) error {
+	if internalCtx, err := s.newInternalContext(ctx); err != nil {
+		return err
+	} else {
+		defer s.retireInternalContext(internalCtx)
+
+		s.currentDBLock.RLock()
+		defer s.currentDBLock.RUnlock()
+
+		return s.currentDB.CanTranslate(internalCtx, query, parameters)
+	}
+}

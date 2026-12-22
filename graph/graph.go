@@ -441,4 +441,9 @@ type Database interface {
 
 	// OptimizeStorage performs routine maintenance operations on the underlying storage
 	OptimizeStorage(ctx context.Context) error
+
+	// CanTranslate verifies the given cypher can be translated to the underlying storage query language.
+	// Returns an error if a problem was encountered and nil on success.
+	// Kinds are not verified.
+	CanTranslate(ctx context.Context, query string, parameters map[string]any) error
 }

@@ -8,8 +8,10 @@ import (
 	"github.com/specterops/dawgs/cypher/frontend"
 	"github.com/specterops/dawgs/cypher/models/cypher"
 	cypherFormat "github.com/specterops/dawgs/cypher/models/cypher/format"
+	"github.com/specterops/dawgs/cypher/models/pgsql"
 	"github.com/specterops/dawgs/cypher/models/pgsql/translate"
 	"github.com/specterops/dawgs/cypher/models/walk"
+	"github.com/specterops/dawgs/graph"
 	"github.com/specterops/dawgs/query"
 )
 
@@ -42,6 +44,26 @@ type preparedRegularQuery struct {
 	commentSource string
 	parameters    map[string]any
 	identity      builderCacheIdentity
+}
+
+// dryrunKindMapper never registers unknown kinds, but it may
+// refresh the shared kind cache.
+type dryrunKindMapper struct {
+	schemaManager *SchemaManager
+}
+
+// calls the standard MapKinds which may update the kinds cache (but won't register any kinds)
+func (s *dryrunKindMapper) MapKinds(ctx context.Context, kinds graph.Kinds) ([]int16, error) {
+	return s.schemaManager.MapKinds(ctx, kinds)
+}
+
+// There's no need to look up or cache or register new kinds for the dry run query.
+// We will just build the query with placeholder kind values.
+func (s *dryrunKindMapper) AssertKinds(
+	_ context.Context,
+	kinds graph.Kinds,
+) ([]int16, error) {
+	return make([]int16, len(kinds)), nil
 }
 
 func prepareRegularQuery(regularQuery *cypher.RegularQuery) (preparedRegularQuery, error) {
@@ -81,6 +103,14 @@ func (s *SchemaManager) compileText(ctx context.Context, source string, paramete
 	})
 }
 
+// compileTextForDryrun translates text without registering unknown kinds.
+// Known kinds may refresh or populate the shared kind cache.
+func (s *SchemaManager) compileTextForDryrun(ctx context.Context, source string, parameters map[string]any, graphID int32) (string, map[string]any, error) {
+	return s.compileWithMapper(ctx, strings.TrimSpace(source), parameters, graphID, nil, func() (*cypher.RegularQuery, error) {
+		return frontend.ParseCypher(frontend.NewContext(), source)
+	}, &dryrunKindMapper{schemaManager: s})
+}
+
 func (s *SchemaManager) compileRegularQuery(ctx context.Context, prepared preparedRegularQuery, graphID int32) (string, map[string]any, error) {
 	return s.compile(ctx, prepared.source, prepared.parameters, graphID, &prepared.identity, func() (*cypher.RegularQuery, error) {
 		return prepared.translationQuery()
@@ -92,7 +122,7 @@ func (s *SchemaManager) compile(ctx context.Context, source string, parameters m
 }
 
 // compileWithMapper preserves legacy compilation for callers without compact snapshot ownership.
-func (s *SchemaManager) compileWithMapper(ctx context.Context, source string, parameters map[string]any, graphID int32, identity *builderCacheIdentity, parse func() (*cypher.RegularQuery, error), mapper KindMapper) (string, map[string]any, error) {
+func (s *SchemaManager) compileWithMapper(ctx context.Context, source string, parameters map[string]any, graphID int32, identity *builderCacheIdentity, parse func() (*cypher.RegularQuery, error), mapper pgsql.KindMapper) (string, map[string]any, error) {
 	if compiled, err := s.compileWithMapperAndCompactSearch(ctx, source, parameters, graphID, identity, parse, mapper, false); err != nil {
 		return "", nil, err
 	} else {
@@ -102,7 +132,7 @@ func (s *SchemaManager) compileWithMapper(ctx context.Context, source string, pa
 
 // compileWithMapperAndCompactSearch admits V2 only when the executing builder
 // has independently established its stable snapshot and query budget lifetime.
-func (s *SchemaManager) compileWithMapperAndCompactSearch(ctx context.Context, source string, parameters map[string]any, graphID int32, identity *builderCacheIdentity, parse func() (*cypher.RegularQuery, error), mapper KindMapper, compactSearch bool) (compiledBuilderQuery, error) {
+func (s *SchemaManager) compileWithMapperAndCompactSearch(ctx context.Context, source string, parameters map[string]any, graphID int32, identity *builderCacheIdentity, parse func() (*cypher.RegularQuery, error), mapper pgsql.KindMapper, compactSearch bool) (compiledBuilderQuery, error) {
 	var (
 		statement string
 		bindings  map[string]any
@@ -140,7 +170,9 @@ func (s *SchemaManager) compileWithMapperAndCompactSearch(ctx context.Context, s
 		}
 	}
 
-	if local, ok := mapper.(*transactionKindMapper); ok && local.bypassTranslations() {
+	if _, dryrun := mapper.(*dryrunKindMapper); dryrun {
+		statement, bindings, err = translationCache.buildUncached(build)
+	} else if local, ok := mapper.(*transactionKindMapper); ok && local.bypassTranslations() {
 		statement, bindings, err = translationCache.buildUncached(build)
 	} else if !optimized {
 		statement, bindings, err = translationCache.BuildUnoptimized(build)
